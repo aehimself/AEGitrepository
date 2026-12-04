@@ -296,37 +296,69 @@ Var
   obj: Pgit_object;
 
   Function TryGetCommitHashFromReference(Const inRef: Pgit_reference; out outHash: String): Boolean;
+  Var
+    resolvedRef: Pgit_reference;
+    targetRef: Pgit_reference;
   Begin
     Result := False;
     outHash := '';
 
-    oid := git_reference_target(inRef);
+    targetRef := inRef;
+    resolvedRef := nil;
 
-    DoLibGit2Call('git_reference_target');
-
-    If Assigned(oid) Then
+    // 1. Check if it's a symbolic reference (e.g., refs/remotes/origin/HEAD)
+    If git_reference_type(inRef) = GIT_REFERENCE_SYMBOLIC Then
     Begin
-      outHash := OidToString(oid);
+      DoLibGit2Call('git_reference_type');
 
-      Exit(True);
+      // 2. Attempt to resolve it to a direct reference
+      If git_reference_resolve(@resolvedRef, inRef) <> 0 Then
+      Begin
+        // The symbolic reference points to a branch that doesn't exist locally.
+        // Gracefully return False instead of letting git_reference_peel crash.
+        Exit(False);
+      End;
+      DoLibGit2Call('git_reference_resolve');
+      targetRef := resolvedRef;
+    End
+    Else
+    Begin
+      DoLibGit2Call('git_reference_type');
     End;
 
-    If HandleLibGit2Output('git_reference_peel', git_reference_peel(@obj, inRef, GIT_OBJECT_COMMIT), [gePeel]) Then
     Try
-      oid := git_object_id(obj);
-
-      DoLibGit2Call('git_object_id');
+      oid := git_reference_target(targetRef);
+      DoLibGit2Call('git_reference_target');
 
       If Assigned(oid) Then
       Begin
         outHash := OidToString(oid);
-
         Result := True;
+        Exit;
+      End;
+
+      // 3. Fallback to peeling (useful for tags pointing to tags, though rare for branches)
+      If HandleLibGit2Output('git_reference_peel', git_reference_peel(@obj, targetRef, GIT_OBJECT_COMMIT), [gePeel]) Then
+      Try
+        oid := git_object_id(obj);
+        DoLibGit2Call('git_object_id');
+
+        If Assigned(oid) Then
+        Begin
+          outHash := OidToString(oid);
+          Result := True;
+        End;
+      Finally
+        git_object_free(obj);
+        DoLibGit2Call('git_object_free');
       End;
     Finally
-      git_object_free(obj);
-
-      DoLibGit2Call('git_object_free');
+      // 4. Free the resolved reference if we created one
+      If Assigned(resolvedRef) Then
+      Begin
+        git_reference_free(resolvedRef);
+        DoLibGit2Call('git_reference_free');
+      End;
     End;
   End;
 Begin

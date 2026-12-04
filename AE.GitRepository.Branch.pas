@@ -18,12 +18,13 @@ Type
   strict private
     _commits: TAEGitCommits;
     _incomingcommits: Integer;
+    _local: Boolean;
     _name: String;
     _outgoingcommits: Integer;
   strict protected
     Procedure InternalCheckout; Override;
   public
-    Constructor Create(Const inContext: TAEGitRepositoryContext; Const inBranchName: String); ReIntroduce;
+    Constructor Create(Const inContext: TAEGitRepositoryContext; Const inBranchName: String; Const inLocal: Boolean); ReIntroduce;
     Destructor Destroy; Override;
     Procedure AbortMerge;
     Procedure AbortRebase;
@@ -36,10 +37,12 @@ Type
     Procedure Rebase(inOnBranch: String = '');
     Procedure Revert_Last_Commit(Const inCommitCount: Integer);
     Procedure UpdateCommitCount(inRemote: String = '');
+    Function ConfiguredRemoteName: String;
     Function MergeInProgress: Boolean;
     Function RebaseInProgress: Boolean;
     Property Commits: TAEGitCommits Read _commits;
     Property IncomingCommits: Integer Read _incomingcommits;
+    Property Local: Boolean Read _local;
     Property Name: String Read _name;
     Property OutgoingCommits: Integer Read _outgoingcommits;
   End;
@@ -96,13 +99,14 @@ Begin
   End;
 End;
 
-Constructor TAEGitBranch.Create(Const inContext: TAEGitRepositoryContext; Const inBranchName: String);
+Constructor TAEGitBranch.Create(Const inContext: TAEGitRepositoryContext; Const inBranchName: String; Const inLocal: Boolean);
 Begin
   inherited Create(inContext);
 
   _commits := TAEGitCommits.Create(Context, inBranchName);
 
   _incomingcommits := 0;
+  _local := inLocal;
   _name := inBranchName;
   _outgoingcommits := 0;
 End;
@@ -381,11 +385,39 @@ Begin
   Context.RefreshBranches;
 End;
 
+Function TAEGitBranch.ConfiguredRemoteName: String;
+Var
+  branch, upstream: Pgit_reference;
+Begin
+  Result := '';
+
+  If Not _local Then
+    Exit;
+
+  Context.HandleLibGit2Output('git_branch_lookup', git_branch_lookup(@branch, Context.Repository, PAnsiChar(UTF8String(_name)), GIT_BRANCH_LOCAL));
+  Try
+    If Context.HandleLibGit2Output('git_branch_upstream', git_branch_upstream(@upstream, branch), [geNotFound]) Then
+    Try
+      Result := String(UTF8String(git_reference_name(upstream)));
+
+      Context.DoLibGit2Call('git_reference_name');
+    Finally
+      git_reference_free(upstream);
+
+      Context.DoLibGit2Call('git_reference_free');
+    End;
+  Finally
+    git_reference_free(branch);
+
+    Context.DoLibGit2Call('git_reference_free');
+  End;
+End;
+
 Procedure TAEGitBranch.UpdateCommitCount(inRemote: String = '');
 Var
   localoid: git_oid;
-  ref, headref, remoteref: Pgit_reference;
-  remotename: PAnsiChar;
+  ref: Pgit_reference;
+  remotename: String;
   remoteoid, walkoid: git_oid;
   ahead, behind: size_t;
   walk: Pgit_revwalk;
@@ -405,76 +437,60 @@ Begin
 
   Context.HandleLibGit2Output('git_reference_name_to_id', git_reference_name_to_id(@localoid, Context.Repository, PAnsiChar(UTF8String('refs/heads/' + _name))));
 
-  Context.HandleLibGit2Output('git_repository_head', git_repository_head(@headref, Context.Repository));
-  Try
-    If Context.HandleLibGit2Output('git_branch_upstream', git_branch_upstream(@remoteref, headref), [geNotFound]) Then
+  remotename := Self.ConfiguredRemoteName;
+  If Not remotename.IsEmpty Then
+  Begin
+    Context.HandleLibGit2Output('git_reference_name_to_id', git_reference_name_to_id(@remoteoid, Context.Repository, PAnsiChar(UTF8String(remotename))));
+    Context.HandleLibGit2Output('git_graph_ahead_behind', git_graph_ahead_behind(@ahead, @behind, Context.Repository, @localoid, @remoteoid));
+
+    _incomingcommits := behind;
+    _outgoingcommits := ahead;
+  End
+  Else
+  Begin
+    _incomingcommits := -1;
+    _outgoingcommits := 0;
+
+    Context.HandleLibGit2Output('git_revwalk_new', git_revwalk_new(@walk, Context.Repository));
     Try
-      remotename := git_reference_name(remoteref);
+      Context.HandleLibGit2Output('git_revwalk_push', git_revwalk_push(walk, @localoid));
 
-      Context.DoLibGit2Call('git_reference_name');
-
-      If Context.HandleLibGit2Output('git_reference_name_to_id', git_reference_name_to_id(@remoteoid, Context.Repository, remotename), [geNotFound]) Then
-      Begin
-        Context.HandleLibGit2Output('git_graph_ahead_behind', git_graph_ahead_behind(@ahead, @behind, Context.Repository, @localoid, @remoteoid));
-
-        _incomingcommits := behind;
-        _outgoingcommits := ahead;
-      End
-    Finally
-      git_reference_free(remoteref);
-
-      Context.DoLibGit2Call('git_reference_free');
-    End
-    Else
-    Begin
-      _incomingcommits := -1;
-      _outgoingcommits := 0;
-
-      Context.HandleLibGit2Output('git_revwalk_new', git_revwalk_new(@walk, Context.Repository));
+      Context.HandleLibGit2Output('git_reference_iterator_glob_new', git_reference_iterator_glob_new(@refiterator, Context.Repository, PAnsiChar(UTF8String('refs/remotes/' + inRemote + '/*'))));
       Try
-        Context.HandleLibGit2Output('git_revwalk_push', git_revwalk_push(walk, @localoid));
+        While Context.HandleLibGit2Output('git_reference_next', git_reference_next(@ref, refiterator), [geIterationOver]) Do
+        Begin
+          Try
+            a := git_reference_type(ref);
 
-        Context.HandleLibGit2Output('git_reference_iterator_glob_new', git_reference_iterator_glob_new(@refiterator, Context.Repository, PAnsiChar(UTF8String('refs/remotes/' + inRemote + '/*'))));
-        Try
-          While Context.HandleLibGit2Output('git_reference_next', git_reference_next(@ref, refiterator), [geIterationOver]) Do
-          Begin
-            Try
-              a := git_reference_type(ref);
+            Context.DoLibGit2Call('git_reference_type');
 
-              Context.DoLibGit2Call('git_reference_type');
+            If a = GIT_REFERENCE_DIRECT Then
+            Begin
+              remoteoid := git_reference_target(ref)^;
 
-              If a = GIT_REFERENCE_DIRECT Then
-              Begin
-                remoteoid := git_reference_target(ref)^;
+              Context.DoLibGit2Call('git_reference_target');
 
-                Context.DoLibGit2Call('git_reference_target');
-
-                Context.HandleLibGit2Output('git_revwalk_hide', git_revwalk_hide(walk, @remoteoid));
-              End;
-            Finally
-              git_reference_free(ref);
-
-              Context.DoLibGit2Call('git_reference_free');
+              Context.HandleLibGit2Output('git_revwalk_hide', git_revwalk_hide(walk, @remoteoid));
             End;
+          Finally
+            git_reference_free(ref);
+
+            Context.DoLibGit2Call('git_reference_free');
           End;
-        Finally
-          git_reference_iterator_free(refiterator);
-
-          Context.DoLibGit2Call('git_reference_iterator_free');
         End;
-
-        While Context.HandleLibGit2Output('git_revwalk_next', git_revwalk_next(@walkoid, walk), [geIterationOver]) Do
-          Inc(_outgoingcommits);
       Finally
-        git_revwalk_free(walk);
+        git_reference_iterator_free(refiterator);
 
-        Context.DoLibGit2Call('git_revwalk_free');
+        Context.DoLibGit2Call('git_reference_iterator_free');
       End;
-    End;
-  Finally
-    git_reference_free(headref);
 
-    Context.DoLibGit2Call('git_reference_free');
+      While Context.HandleLibGit2Output('git_revwalk_next', git_revwalk_next(@walkoid, walk), [geIterationOver]) Do
+        Inc(_outgoingcommits);
+    Finally
+      git_revwalk_free(walk);
+
+      Context.DoLibGit2Call('git_revwalk_free');
+    End;
   End;
 
   If (_incomingcommits > previncoming) Or (_outgoingcommits > prevoutgoing) Then
@@ -1035,7 +1051,7 @@ Begin
   End;
 
   If Self.Loaded Then
-    _branches.Add(inBranchName, TAEGitBranch.Create(Context, inBranchName));
+    _branches.Add(inBranchName, TAEGitBranch.Create(Context, inBranchName, True));
 End;
 
 Function TAEGitBranches.GetCurrent: TAEGitHeadTarget;
@@ -1064,78 +1080,84 @@ End;
 
 Procedure TAEGitBranches.InternalRefresh;
 Var
-  names: TArray<String>;
-  name: String;
+  names: TList<TPair<String, Boolean>>;
+  name: TPair<String, Boolean>;
   branch: TAEGitBranch;
   keystoremove: TList<String>;
   ref: Pgit_reference;
   iterator: Pgit_branch_iterator;
   branchtypeoutput: git_branch_t;
   branchname: PAnsiChar;
-  a: Integer;
+  key: String;
 Begin
   Self.FreeCurrent;
 
   Self.Loaded := False;
-  SetLength(names, 0);
-
-  Context.HandleLibGit2Output('git_branch_iterator_new', git_branch_iterator_new(@iterator, Context.Repository, GIT_BRANCH_ALL));
+  names := TList<TPair<String, Boolean>>.Create;
   Try
-    Repeat
-      If Not Context.HandleLibGit2Output('git_branch_next', git_branch_next(@ref, @branchtypeoutput, iterator), [geIterationOver]) Then
-        Break;
 
-      Try
-        If Context.HandleLibGit2Output('git_branch_name', git_branch_name(@branchname, ref), [geNotFound]) Then
-        Begin
-          a := Length(names);
-          SetLength(names, a + 1);
+    Context.HandleLibGit2Output('git_branch_iterator_new', git_branch_iterator_new(@iterator, Context.Repository, GIT_BRANCH_ALL));
+    Try
+      Repeat
+        If Not Context.HandleLibGit2Output('git_branch_next', git_branch_next(@ref, @branchtypeoutput, iterator), [geIterationOver]) Then
+          Break;
 
-          names[a] := String(UTF8String(branchname));
+        Try
+          If Context.HandleLibGit2Output('git_branch_name', git_branch_name(@branchname, ref), [geNotFound]) Then
+            names.Add(TPair<String, Boolean>.Create(String(UTF8String(branchname)), branchtypeoutput = GIT_BRANCH_LOCAL));
+        Finally
+          git_reference_free(ref);
+
+          Context.DoLibGit2Call('git_reference_free');
         End;
-      Finally
-        git_reference_free(ref);
+      Until False;
+    Finally
+      git_branch_iterator_free(iterator);
 
-        Context.DoLibGit2Call('git_reference_free');
-      End;
-    Until False;
-  Finally
-    git_branch_iterator_free(iterator);
-
-    Context.DoLibGit2Call('git_branch_iterator_free');
-  End;
-
-  keystoremove := TList<String>.Create;
-  Try
-    _order.Clear;
-
-    keystoremove.AddRange(_branches.Keys);
-
-    For name In names Do
-    Begin
-      If Not _branches.TryGetValue(name, branch) Then
-      Begin
-        branch := TAEGitBranch.Create(Context, name);
-
-        _branches.Add(name, branch);
-      End
-      Else
-        branch.Commits.Refresh(False);
-
-      _order.Add(name);
-
-      keystoremove.Remove(name);
+      Context.DoLibGit2Call('git_branch_iterator_free');
     End;
 
-    For name In keystoremove Do
-      _branches.Remove(name);
+    keystoremove := TList<String>.Create;
+    Try
+      _order.Clear;
+
+      keystoremove.AddRange(_branches.Keys);
+
+      For name In names Do
+      Begin
+        If _branches.TryGetValue(name.Key, branch) And (branch.Local <> name.Value) Then
+        Begin
+          _branches.Remove(name.Key);
+
+          branch := nil;
+        End;
+
+        If Not Assigned(branch) Then
+        Begin
+          branch := TAEGitBranch.Create(Context, name.Key, name.Value);
+
+          _branches.Add(name.Key, branch);
+        End
+        Else
+          branch.Commits.Refresh(False);
+
+        _order.Add(name.Key);
+
+        keystoremove.Remove(name.Key);
+      End;
+
+      For key In keystoremove Do
+        _branches.Remove(key);
+    Finally
+      FreeAndNil(keystoremove);
+    End;
+
+    Self.Loaded := True;
+
+    UpdateCurrent;
   Finally
-    FreeAndNil(keystoremove);
+    FreeAndNil(names);
   End;
-
-  Self.Loaded := True;
-
-  UpdateCurrent;
 End;
 
 Procedure TAEGitBranches.UpdateCurrent;
@@ -1168,7 +1190,7 @@ Begin
         _current := _branches[name]
       Else
       Begin
-        _current := TAEGitBranch.Create(Context, name);
+        _current := TAEGitBranch.Create(Context, name, True);
         _currentowned := True;
       End;
     End

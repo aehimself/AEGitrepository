@@ -14,7 +14,7 @@ Type
   public
     Constructor Create(Const inContext: TAEGitRepositoryContext; Const inName, inURL: String); ReIntroduce;
     Procedure Delete;
-    Procedure Prune;
+    Procedure Prune(Const inPruneStaleLocalBranches: Boolean = False);
     Property Name: String Read _name Write SetName;
     Property URL: String Read _url Write SetURL;
   End;
@@ -40,7 +40,8 @@ Type
 
 Implementation
 
-Uses libgit2, System.SysUtils, AE.GitRepository.Exception, AE.GitRepository.Libgit2Callbacks;
+Uses libgit2, System.SysUtils, AE.GitRepository.Exception, AE.GitRepository.Libgit2Callbacks,
+     AE.GitRepository.Base, AE.GitRepository.Branch, AE.GitRepository.TypeDef;
 
 //
 // TAEGitRemote
@@ -72,30 +73,105 @@ Begin
   Context.RefreshRemotes;
 End;
 
-Procedure TAEGitRemote.Prune;
+Procedure TAEGitRemote.Prune(Const inPruneStaleLocalBranches: Boolean = False);
 Var
   remote: Pgit_remote;
   callbacks: git_remote_callbacks;
+  branches: TAEGitBranches;
+  branch: TAEGitBranch;
+  candidates: TList<String>;
+  name: String;
+  upstreamremote: git_buf;
+  ref: Pgit_reference;
+  checkedout: Integer;
 Begin
-  Context.HandleLibGit2Output('git_remote_lookup', git_remote_lookup(@remote, Context.Repository, PAnsiChar(UTF8String(_name))));
+  branches := nil;
+  candidates := nil;
   Try
-    Context.HandleLibGit2Output('git_remote_init_callbacks', git_remote_init_callbacks(@callbacks, GIT_REMOTE_CALLBACKS_VERSION));
+    If inPruneStaleLocalBranches Then
+    Begin
+      candidates := TList<String>.Create;
+      branches := (Context As TAEGitRepositoryBase).Branches;
+      branches.Refresh;
 
-    callbacks.payload := Context;
-    callbacks.credentials := LibGit2AuthCallback;
+      For name In branches.Names Do
+      Begin
+        branch := branches[name];
+        If Not branch.Local Then
+          Continue;
+        If branch.ConfiguredRemoteName.IsEmpty Then
+          Continue;
 
-    Context.HandleLibGit2Output('git_remote_connect', git_remote_connect(remote, GIT_DIRECTION_FETCH, @callbacks, nil, nil));
+        upstreamremote := Default(git_buf);
+        Try
+          Context.HandleLibGit2Output('git_branch_upstream_remote', git_branch_upstream_remote(@upstreamremote, Context.Repository, PAnsiChar(UTF8String('refs/heads/' + name))));
+          If String(UTF8String(upstreamremote.ptr)) = _name Then
+            candidates.Add(name);
+        Finally
+          git_buf_dispose(@upstreamremote);
+
+          Context.DoLibGit2Call('git_buf_dispose');
+        End;
+      End;
+    End;
+
+    Context.HandleLibGit2Output('git_remote_lookup', git_remote_lookup(@remote, Context.Repository, PAnsiChar(UTF8String(_name))));
     Try
-      Context.HandleLibGit2Output('git_remote_prune', git_remote_prune(remote, @callbacks));
+      Context.HandleLibGit2Output('git_remote_init_callbacks', git_remote_init_callbacks(@callbacks, GIT_REMOTE_CALLBACKS_VERSION));
 
-      Context.RefreshBranches;
+      callbacks.payload := Context;
+      callbacks.credentials := LibGit2AuthCallback;
+
+      Context.HandleLibGit2Output('git_remote_connect', git_remote_connect(remote, GIT_DIRECTION_FETCH, @callbacks, nil, nil));
+      Try
+        Context.HandleLibGit2Output('git_remote_prune', git_remote_prune(remote, @callbacks));
+
+        Context.RefreshBranches;
+      Finally
+        Context.HandleLibGit2Output('git_remote_disconnect', git_remote_disconnect(remote));
+      End;
     Finally
-      Context.HandleLibGit2Output('git_remote_disconnect', git_remote_disconnect(remote));
+      git_remote_free(remote);
+
+      Context.DoLibGit2Call('git_remote_free');
+    End;
+
+    If inPruneStaleLocalBranches Then
+    Begin
+      branches.BeginUpdate;
+      Try
+        For name In candidates Do
+        Begin
+          branch := branches[name];
+          If Not branch.Local Then
+            Continue;
+          If Not branch.ConfiguredRemoteName.IsEmpty Then
+            Continue;
+
+          Context.HandleLibGit2Output('git_branch_lookup', git_branch_lookup(@ref, Context.Repository, PAnsiChar(UTF8String(name)), GIT_BRANCH_LOCAL));
+          Try
+            checkedout := git_branch_is_checked_out(ref);
+            If checkedout < 0 Then
+              Context.HandleLibGit2Output('git_branch_is_checked_out', checkedout)
+            Else If checkedout = 0 Then
+              Context.DoLibGit2Call('git_branch_is_checked_out', geFalse)
+            Else
+              Context.DoLibGit2Call('git_branch_is_checked_out', geTrue);
+          Finally
+            git_reference_free(ref);
+
+            Context.DoLibGit2Call('git_reference_free');
+          End;
+
+          If checkedout = 0 Then
+            branch.Delete;
+        End;
+      Finally
+        branches.EndUpdate;
+      End;
     End;
   Finally
-    git_remote_free(remote);
-
-    Context.DoLibGit2Call('git_remote_free');
+    FreeAndNil(candidates);
   End;
 End;
 

@@ -16,13 +16,17 @@ Type
   TAEGitRepositoryRefreshableObject = Class(TAEGitRepositoryContextedObject)
   strict private
     _loaded: Boolean;
+    _updatecount: Integer;
+    _refreshpending: Boolean;
   strict protected
     Procedure InternalClear; Virtual; Abstract;
     Procedure InternalRefresh; Virtual; Abstract;
     Property Loaded: Boolean Read _loaded Write _loaded;
   public
     Procedure AfterConstruction; Override;
+    Procedure BeginUpdate;
     Procedure Clear;
+    Procedure EndUpdate;
     Procedure Refresh(Const inForceLoading: Boolean = True);
   End;
 
@@ -35,6 +39,11 @@ Begin
   Self.Clear;
 End;
 
+Procedure TAEGitRepositoryRefreshableObject.BeginUpdate;
+Begin
+  Inc(_updatecount);
+End;
+
 Procedure TAEGitRepositoryRefreshableObject.Clear;
 Begin
   Self.InternalClear;
@@ -42,10 +51,28 @@ Begin
   _loaded := False;
 End;
 
+Procedure TAEGitRepositoryRefreshableObject.EndUpdate;
+Begin
+  If _updatecount = 0 Then
+    Exit;
+
+  Dec(_updatecount);
+
+  If (_updatecount = 0) And _refreshpending Then
+  Begin
+    _refreshpending := False;
+    
+    Self.Refresh;
+  End;
+End;
+
 Procedure TAEGitRepositoryRefreshableObject.Refresh(Const inForceLoading: Boolean = True);
 Begin
   If _loaded Or inForceLoading Then
-    Self.InternalRefresh;
+    If _updatecount > 0 Then
+      _refreshpending := True
+    Else
+      Self.InternalRefresh;
 End;
 
 End.
