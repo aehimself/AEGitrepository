@@ -23,7 +23,6 @@ Type
     _settings: TAEGitRepositorySettings;
     _stashes: TAEGitStashes;
     _worktree: TAEGitWorkTree;
-    Function GetConflictEncoding(Const inGitPath: String; Var outOwned: Boolean): TEncoding;
     Function GetConflictWorkTreePath(Const inGitPath: String): String;
     Procedure StageResolvedConflict(Const inIndex: Pgit_index; Const inGitPath: String);
     Function GetCommitDecorationCache: TAEGitCommitDecorationCache;
@@ -56,7 +55,8 @@ Type
 
 Implementation
 
-Uses System.IOUtils, AE.GitRepository.Exception, System.Generics.Collections, AE.GitRepository.Commit, AE.GitRepository.WorkTreeFile;
+Uses System.IOUtils, AE.GitRepository.Exception, System.Generics.Collections, AE.GitRepository.Commit,
+     AE.GitRepository.Encoding;
 
 Function TAEGitRepositoryBase.HandleLibGit2Output(Const inMethod: String; Const inCommandResult: Integer; Const inAcceptableErrorCodes: TAEGitErrorCodes = []): Boolean;
 Var
@@ -496,6 +496,7 @@ Destructor TAEGitRepositoryBase.Destroy;
 Begin
   If Assigned(_repo) Then
   Begin
+    ClearWorkTreeEncodingOverrides(_repo);
     git_repository_free(_repo);
 
     DoLibGit2Call('git_repository_free');
@@ -552,22 +553,6 @@ Begin
   _worktree.Clear;
 End;
 
-Function TAEGitRepositoryBase.GetConflictEncoding(Const inGitPath: String; Var outOwned: Boolean): TEncoding;
-Var
-  wtfile, temporary: TAEGitWorkTreeFile;
-Begin
-  For wtfile In _worktree.Files(inGitPath) Do
-    If Assigned(wtfile.ContentEncoding) Then
-      Exit(wtfile.GetEffectiveContentEncoding(outOwned));
-
-  temporary := TAEGitWorkTreeFile.Create(Self, inGitPath, gfsConflicted);
-  Try
-    Result := temporary.GetEffectiveContentEncoding(outOwned);
-  Finally
-    temporary.Free;
-  End;
-End;
-
 Function TAEGitRepositoryBase.GetConflictWorkTreePath(Const inGitPath: String): String;
 Var
   workdir: PAnsiChar;
@@ -583,99 +568,59 @@ End;
 
 Procedure TAEGitRepositoryBase.WriteConflictContent(Const inGitPath, inContent: String);
 Var
-  encoding: TEncoding;
-  owned: Boolean;
+  filters: Pgit_filter_list;
+  filtered: git_buf;
+  gitpath: UTF8String;
+  bytes, output: TBytes;
+  buffer: Pointer;
+  size: NativeUInt;
+  empty: Byte;
 Begin
-  encoding := GetConflictEncoding(inGitPath, owned);
+  gitpath := UTF8String(inGitPath);
+  bytes := TEncoding.UTF8.GetBytes(inContent);
+  empty := 0;
+  buffer := @empty;
+  size := Length(bytes);
+  If size > 0 Then
+    buffer := @bytes[0];
+
+  filters := nil;
+  HandleLibGit2Output('git_filter_list_load',
+    git_filter_list_load(@filters, _repo, nil, PAnsiChar(gitpath), GIT_FILTER_TO_WORKTREE, 0));
   Try
-    TFile.WriteAllBytes(GetConflictWorkTreePath(inGitPath), encoding.GetBytes(inContent));
+    If Assigned(filters) Then
+    Begin
+      FillChar(filtered, SizeOf(filtered), 0);
+      Try
+        HandleLibGit2Output('git_filter_list_apply_to_buffer',
+          git_filter_list_apply_to_buffer(@filtered, filters, PAnsiChar(buffer), size));
+        SetLength(output, NativeInt(filtered.size));
+        If filtered.size > 0 Then
+          Move(filtered.ptr^, output[0], NativeInt(filtered.size));
+        TFile.WriteAllBytes(GetConflictWorkTreePath(inGitPath), output);
+      Finally
+        git_buf_dispose(@filtered);
+        DoLibGit2Call('git_buf_dispose');
+      End;
+    End
+    Else
+      TFile.WriteAllBytes(GetConflictWorkTreePath(inGitPath), bytes);
   Finally
-    If owned Then
-      encoding.Free;
+    If Assigned(filters) Then
+    Begin
+      git_filter_list_free(filters);
+      DoLibGit2Call('git_filter_list_free');
+    End;
   End;
 End;
 
 Procedure TAEGitRepositoryBase.StageResolvedConflict(Const inIndex: Pgit_index; Const inGitPath: String);
 Var
-  encoding: TEncoding;
-  owned: Boolean;
   gitpath: UTF8String;
-  entry: Pgit_index_entry;
-  updated: git_index_entry;
-  filters: Pgit_filter_list;
-  filtered: git_buf;
-  bytes: TBytes;
-  buffer: Pointer;
-  size: NativeUInt;
-  empty: Byte;
 Begin
-  encoding := GetConflictEncoding(inGitPath, owned);
-  Try
-    gitpath := UTF8String(inGitPath);
-    If encoding.CodePage = TEncoding.UTF8.CodePage Then
-      HandleLibGit2Output('git_index_add_bypath', git_index_add_bypath(inIndex, PAnsiChar(gitpath)))
-    Else
-    Begin
-      entry := git_index_get_bypath(inIndex, PAnsiChar(gitpath), 2);
-      DoLibGit2Call('git_index_get_bypath');
-
-      If Not Assigned(entry) Then
-      Begin
-        entry := git_index_get_bypath(inIndex, PAnsiChar(gitpath), 3);
-        DoLibGit2Call('git_index_get_bypath');
-      End;
-
-      If Not Assigned(entry) Then
-      Begin
-        entry := git_index_get_bypath(inIndex, PAnsiChar(gitpath), 1);
-        DoLibGit2Call('git_index_get_bypath');
-      End;
-
-      If Not Assigned(entry) Then
-        Raise EAEGitException.Create('File is missing from the index: ' + inGitPath);
-
-      FillChar(updated, SizeOf(updated), 0);
-      updated.mode := entry.mode;
-      updated.path := PAnsiChar(gitpath);
-      bytes := TEncoding.UTF8.GetBytes(encoding.GetString(TFile.ReadAllBytes(GetConflictWorkTreePath(inGitPath))));
-      empty := 0;
-      buffer := @empty;
-      size := Length(bytes);
-
-      If size > 0 Then
-        buffer := @bytes[0];
-
-      filters := nil;
-      HandleLibGit2Output('git_filter_list_load', git_filter_list_load(@filters, _repo, nil, PAnsiChar(gitpath), GIT_FILTER_TO_ODB, 0));
-      Try
-        FillChar(filtered, SizeOf(filtered), 0);
-        Try
-          If Assigned(filters) Then
-          Begin
-            HandleLibGit2Output('git_filter_list_apply_to_buffer', git_filter_list_apply_to_buffer(@filtered, filters, PAnsiChar(buffer), size));
-            buffer := filtered.ptr;
-            size := filtered.size;
-          End;
-
-          HandleLibGit2Output('git_index_add_from_buffer', git_index_add_from_buffer(inIndex, @updated, buffer, size));
-        Finally
-          git_buf_dispose(@filtered);
-          DoLibGit2Call('git_buf_dispose');
-        End;
-      Finally
-        If Assigned(filters) Then
-        Begin
-          git_filter_list_free(filters);
-          DoLibGit2Call('git_filter_list_free');
-        End;
-      End;
-    End;
-
-    HandleLibGit2Output('git_index_write', git_index_write(inIndex));
-  Finally
-    If owned Then
-      encoding.Free;
-  End;
+  gitpath := UTF8String(inGitPath);
+  HandleLibGit2Output('git_index_add_bypath', git_index_add_bypath(inIndex, PAnsiChar(gitpath)));
+  HandleLibGit2Output('git_index_write', git_index_write(inIndex));
 End;
 
 Function TAEGitRepositoryBase.SolveConflicts: Boolean;

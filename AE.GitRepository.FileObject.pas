@@ -27,6 +27,7 @@ Type
     Function GetDiffString(Const inEncoding: TEncoding): String; Virtual; Abstract;
     Function GetOriginalContent: String; Virtual;
     Function InternalGetOriginalContent(Const inEncoding: TEncoding): String; Virtual; Abstract;
+    Function OverridesWorkTreeEncoding: Boolean; Virtual;
   public
     Constructor Create(Const inContext: TAEGitRepositoryContext; Const inGitPath: String; Const inStatus: TAEGitFileStatus); ReIntroduce; Virtual;
     Destructor Destroy; Override;
@@ -40,7 +41,7 @@ Type
 
 Implementation
 
-Uses libgit2;
+Uses libgit2, AE.GitRepository.Encoding;
 
 Constructor TAEGitRepositoryFile.Create(Const inContext: TAEGitRepositoryContext; Const inGitPath: String; Const inStatus: TAEGitFileStatus);
 Begin
@@ -58,6 +59,8 @@ End;
 
 Destructor TAEGitRepositoryFile.Destroy;
 Begin
+  If OverridesWorkTreeEncoding Then
+    SetWorkTreeEncodingOverride(Self, nil, '', nil);
   FreeAndNil(_diff);
 
   inherited;
@@ -96,11 +99,18 @@ Begin
   If _contentencoding = inEncoding Then
     Exit;
 
+  If OverridesWorkTreeEncoding Then
+    SetWorkTreeEncodingOverride(Self, Context.Repository, _gitpath, inEncoding);
   _contentencoding := inEncoding;
   _originalcontent := '';
 
   _diff.AsString := '';
   _diff.FullContent := '';
+End;
+
+Function TAEGitRepositoryFile.OverridesWorkTreeEncoding: Boolean;
+Begin
+  Result := False;
 End;
 
 Function TAEGitRepositoryFile.GetEffectiveContentEncoding(Var outOwned: Boolean): TEncoding;
@@ -117,7 +127,7 @@ Begin
 
   If Context.HandleLibGit2Output('git_attr_has_value', git_attr_has_value(value)) Then
   Begin
-    Result := TEncoding.GetEncoding(String(UTF8String(value)));
+    Result := GetWorkTreeEncoding(String(UTF8String(value)));
 
     outOwned := True;
   End

@@ -42,7 +42,8 @@ Type
 
 Implementation
 
-Uses libgit2, System.SysUtils, AE.GitRepository.Exception, AE.GitRepository.Libgit2Callbacks;
+Uses libgit2, System.SysUtils, AE.GitRepository.Exception, AE.GitRepository.Libgit2Callbacks,
+     AE.GitRepository.Encoding;
 
 Procedure TAEGitRepository.Clone(Const inRepository, inLocalFolder: String);
 Var
@@ -66,6 +67,7 @@ Begin
   If Not Assigned(LibGit2Repository) Then
     Raise EAEGitException.Create('The repository is not yet open!');
 
+  ClearWorkTreeEncodingOverrides(LibGit2Repository);
   git_repository_free(LibGit2Repository);
 
   DoLibGit2Call('git_repository_free');
@@ -240,8 +242,10 @@ End;
 
 initialization
   InitLibGit2;
+  RegisterWorkTreeEncodingFilter;
 
 finalization
+  UnregisterWorkTreeEncodingFilter;
   ShutdownLibgit2;
 
 End.

@@ -1,0 +1,455 @@
+{
+  AEGitRepository © 2026 by Akos Eigler is licensed under CC BY 4.0.
+  To view a copy of this license, visit http://creativecommons.org/licenses/by/4.0/
+
+  This license requires that reusers give credit to the creator. It allows reusers to distribute, remix, adapt,
+  and build upon the material in any medium or format, even for commercial purposes.
+}
+Unit AE.GitRepository.Encoding;
+
+Interface
+
+Uses libgit2, System.SysUtils;
+
+Procedure RegisterWorkTreeEncodingFilter;
+Procedure UnregisterWorkTreeEncodingFilter;
+Procedure SetWorkTreeEncodingOverride(Const inOwner: TObject; Const inRepository: Pgit_repository;
+  Const inPath: String; Const inEncoding: TEncoding);
+Procedure ClearWorkTreeEncodingOverrides(Const inRepository: Pgit_repository);
+Function GetWorkTreeEncoding(Const inName: String): TEncoding;
+
+Implementation
+
+Uses System.Classes, System.Generics.Collections, System.SyncObjs;
+
+Type
+  PEncodingFilter = ^TEncodingFilter;
+  TEncodingFilter = Record
+    version: Cardinal;
+    attributes: PAnsiChar;
+    initialize: Pointer;
+    shutdown: Pointer;
+    check: Pointer;
+    apply: Pointer;
+    stream: Pointer;
+    cleanup: Pointer;
+  End;
+
+  PEncodingStream = ^TEncodingStream;
+  TStreamWrite = Function(inStream: PEncodingStream; Const inBuffer: PAnsiChar; inLength: NativeUInt): Integer; Cdecl;
+  TStreamClose = Function(inStream: PEncodingStream): Integer; Cdecl;
+  TStreamFree = Procedure(inStream: PEncodingStream); Cdecl;
+  TEncodingStream = Record
+    write: TStreamWrite;
+    close: TStreamClose;
+    free: TStreamFree;
+    next: PEncodingStream;
+    data: TMemoryStream;
+    payload: Pointer;
+    failed: Boolean;
+  End;
+
+  PFilterPayload = ^TFilterPayload;
+  TFilterPayload = Record
+    encoding: TEncoding;
+    path: String;
+    mode: Integer;
+    utf16bom: Boolean;
+  End;
+
+  TEncodingOverride = Class
+    owner: TObject;
+    repository: Pgit_repository;
+    workdir: String;
+    path: String;
+    codepage: Cardinal;
+  End;
+
+Function git_filter_register(Const name: PAnsiChar; filter: PEncodingFilter; priority: Integer): Integer; Cdecl; External libgit2_dll;
+Function git_filter_unregister(Const name: PAnsiChar): Integer; Cdecl; External libgit2_dll;
+Function git_filter_source_repo(Const source: Pointer): Pgit_repository; Cdecl; External libgit2_dll;
+Function git_filter_source_path(Const source: Pointer): PAnsiChar; Cdecl; External libgit2_dll;
+Function git_filter_source_mode(Const source: Pointer): Integer; Cdecl; External libgit2_dll;
+Procedure git_error_set_str(errorclass: Integer; Const message: PAnsiChar); Cdecl; External libgit2_dll;
+
+Const
+  FilterName = 'ae-working-tree-encoding';
+  FilterAttributes = 'working-tree-encoding';
+
+Var
+  EncodingFilter: TEncodingFilter;
+  Overrides: TObjectList<TEncodingOverride>;
+  OverrideLock: TCriticalSection;
+
+Function FilterError(Const inMessage: String): Integer;
+Begin
+  git_error_set_str(GIT_ERROR_FILTER, PAnsiChar(UTF8String(inMessage)));
+  Result := -1;
+End;
+
+Procedure ClearWorkTreeEncodingOverrides(Const inRepository: Pgit_repository);
+Var
+  i: Integer;
+Begin
+  If Not Assigned(inRepository) Then
+    Exit;
+  OverrideLock.Acquire;
+  Try
+    For i := Overrides.Count - 1 DownTo 0 Do
+      If Overrides[i].repository = inRepository Then
+        Overrides.Delete(i);
+  Finally
+    OverrideLock.Release;
+  End;
+End;
+
+Function GetWorkTreeEncoding(Const inName: String): TEncoding;
+Var
+  normalized: String;
+Begin
+  normalized := inName.Replace('-', '').Replace('_', '');
+  If SameText(normalized, 'UTF16') Or SameText(normalized, 'UTF16LE') Then
+    Result := TEncoding.GetEncoding(1200)
+  Else If SameText(normalized, 'UTF16BE') Then
+    Result := TEncoding.GetEncoding(1201)
+  Else
+    Result := TEncoding.GetEncoding(inName);
+End;
+
+Procedure SetWorkTreeEncodingOverride(Const inOwner: TObject; Const inRepository: Pgit_repository;
+  Const inPath: String; Const inEncoding: TEncoding);
+Var
+  item: TEncodingOverride;
+  i: Integer;
+Begin
+  OverrideLock.Acquire;
+  Try
+    For i := Overrides.Count - 1 DownTo 0 Do
+      If Overrides[i].owner = inOwner Then
+        Overrides.Delete(i);
+
+    If Assigned(inEncoding) Then
+    Begin
+      item := TEncodingOverride.Create;
+      item.owner := inOwner;
+      item.repository := inRepository;
+      If Assigned(inRepository) Then
+        item.workdir := String(UTF8String(git_repository_workdir(inRepository)));
+      item.path := inPath;
+      item.codepage := inEncoding.CodePage;
+      Overrides.Add(item);
+    End;
+  Finally
+    OverrideLock.Release;
+  End;
+End;
+
+Function FilterCheck(inFilter: PEncodingFilter; outPayload: PPointer;
+  inSource: Pointer; inValues: PPAnsiChar): Integer; Cdecl;
+Var
+  payload: PFilterPayload;
+  value: PAnsiChar;
+  repository: Pgit_repository;
+  name, path, normalized, workdir: String;
+  codepage: Cardinal;
+  i: Integer;
+  found: Boolean;
+Begin
+  Result := GIT_PASSTHROUGH;
+  Try
+    path := String(UTF8String(git_filter_source_path(inSource)));
+    repository := git_filter_source_repo(inSource);
+    workdir := '';
+    If Assigned(repository) Then
+      workdir := String(UTF8String(git_repository_workdir(repository)));
+    found := False;
+    codepage := 0;
+    OverrideLock.Acquire;
+    Try
+      For i := Overrides.Count - 1 DownTo 0 Do
+        If Not workdir.IsEmpty And SameFileName(Overrides[i].workdir, workdir) And
+          (Overrides[i].path = path) Then
+        Begin
+          codepage := Overrides[i].codepage;
+          found := True;
+          Break;
+        End;
+    Finally
+      OverrideLock.Release;
+    End;
+
+    value := nil;
+    If Assigned(inValues) Then
+      value := inValues^;
+
+    If Not found Then
+    Begin
+      If Not git_attr_has_value(value) Then
+        Exit;
+      name := String(UTF8String(value));
+    End;
+
+    New(payload);
+    payload.encoding := nil;
+    payload.utf16bom := False;
+    Try
+      payload.path := path;
+      payload.mode := git_filter_source_mode(inSource);
+      If found Then
+        payload.encoding := TEncoding.GetEncoding(codepage)
+      Else
+      Begin
+        normalized := name.Replace('-', '').Replace('_', '');
+        payload.utf16bom := SameText(normalized, 'UTF16');
+        payload.encoding := GetWorkTreeEncoding(name);
+      End;
+
+      If (payload.encoding.CodePage = TEncoding.UTF8.CodePage) And Not payload.utf16bom Then
+      Begin
+        payload.encoding.Free;
+        Dispose(payload);
+        Exit;
+      End;
+      outPayload^ := payload;
+      Result := 0;
+    Except
+      payload.encoding.Free;
+      Dispose(payload);
+      Raise;
+    End;
+  Except
+    On E: Exception Do
+      Result := FilterError('Encoding filter for ' + path + ': ' + E.Message);
+  End;
+End;
+
+Function EqualBytes(Const left, right: TBytes): Boolean;
+Begin
+  Result := Length(left) = Length(right);
+  If Result And (Length(left) > 0) Then
+    Result := CompareMem(@left[0], @right[0], Length(left));
+End;
+
+Function IsValidUTF8(Const inBytes: TBytes): Boolean;
+Begin
+  Try
+    Result := EqualBytes(inBytes, TEncoding.UTF8.GetBytes(TEncoding.UTF8.GetString(inBytes)));
+  Except
+    On E: EEncodingError Do
+      Result := False;
+  End;
+End;
+
+Function ConvertContent(Const inPayload: PFilterPayload; Const inBytes: TBytes): TBytes;
+Var
+  encoding: TEncoding;
+  bytes, roundtrip: TBytes;
+  text: String;
+  bom: Integer;
+Begin
+  If Length(inBytes) = 0 Then
+    Exit(nil);
+
+  encoding := inPayload.encoding;
+  bom := 0;
+  If inPayload.mode = GIT_FILTER_TO_ODB Then
+  Begin
+    If inPayload.utf16bom Then
+    Begin
+      If (Length(inBytes) < 2) Or Not (((inBytes[0] = $FF) And (inBytes[1] = $FE)) Or
+        ((inBytes[0] = $FE) And (inBytes[1] = $FF))) Then
+        Raise EEncodingError.Create('UTF-16 content must begin with a byte order mark');
+      bom := 2;
+      If inBytes[0] = $FE Then
+        encoding := TEncoding.BigEndianUnicode;
+    End
+    Else If (encoding.CodePage = 1200) Or (encoding.CodePage = 1201) Then
+      If (Length(inBytes) >= 2) And (((inBytes[0] = $FF) And (inBytes[1] = $FE)) Or
+        ((inBytes[0] = $FE) And (inBytes[1] = $FF))) Then
+        Raise EEncodingError.Create('A byte order mark is not allowed for UTF-16LE or UTF-16BE');
+
+    text := encoding.GetString(inBytes, bom, Length(inBytes) - bom);
+    bytes := Copy(inBytes, bom, Length(inBytes) - bom);
+    roundtrip := encoding.GetBytes(text);
+    If Not EqualBytes(bytes, roundtrip) Then
+      Raise EEncodingError.Create('Input cannot be converted without losing data');
+    Result := TEncoding.UTF8.GetBytes(text);
+    If TEncoding.UTF8.GetString(Result) <> text Then
+      Raise EEncodingError.Create('Input contains invalid Unicode');
+  End
+  Else
+  Begin
+    If Not IsValidUTF8(inBytes) Then
+    Begin
+      text := encoding.GetString(inBytes);
+      If Not EqualBytes(inBytes, encoding.GetBytes(text)) Then
+        Raise EEncodingError.Create('Legacy repository content cannot be decoded without losing data');
+      Exit(Copy(inBytes));
+    End;
+    text := TEncoding.UTF8.GetString(inBytes);
+    If Not EqualBytes(inBytes, TEncoding.UTF8.GetBytes(text)) Then
+      Raise EEncodingError.Create('Invalid UTF-8 in repository content');
+    bytes := encoding.GetBytes(text);
+    If encoding.GetString(bytes) <> text Then
+      Raise EEncodingError.Create('Content cannot be represented in the working tree encoding');
+    If inPayload.utf16bom Then
+    Begin
+      SetLength(Result, Length(bytes) + 2);
+      Result[0] := $FF;
+      Result[1] := $FE;
+      If Length(bytes) > 0 Then
+        Move(bytes[0], Result[2], Length(bytes));
+    End
+    Else
+      Result := bytes;
+  End;
+End;
+
+Function StreamWrite(inStream: PEncodingStream; Const inBuffer: PAnsiChar; inLength: NativeUInt): Integer; Cdecl;
+Begin
+  Try
+    If inLength > NativeUInt(High(Integer)) Then
+      Raise EEncodingError.Create('Encoding input is too large');
+    If inLength > 0 Then
+      inStream.data.WriteBuffer(inBuffer^, Integer(inLength));
+    Result := 0;
+  Except
+    On E: Exception Do
+    Begin
+      inStream.failed := True;
+      Result := FilterError('Encoding filter: ' + E.Message);
+    End;
+  End;
+End;
+
+Function StreamClose(inStream: PEncodingStream): Integer; Cdecl;
+Var
+  input, output: TBytes;
+  payload: PFilterPayload;
+  error: Pgit_error;
+  message: String;
+Begin
+  payload := PFilterPayload(inStream.payload);
+  Try
+    If inStream.failed Then
+    Begin
+      inStream.next.close(inStream.next);
+      Exit(FilterError('Encoding filter for ' + payload.path + ': input stream failed'));
+    End;
+    If inStream.data.Size > High(Integer) Then
+      Raise EEncodingError.Create('Encoding input is too large');
+    SetLength(input, Integer(inStream.data.Size));
+    If Length(input) > 0 Then
+      Move(inStream.data.Memory^, input[0], Length(input));
+    output := ConvertContent(payload, input);
+    If Length(output) > 0 Then
+    Begin
+      Result := inStream.next.write(inStream.next, PAnsiChar(@output[0]), Length(output));
+      If Result < 0 Then
+      Begin
+        error := git_error_last;
+        If Assigned(error) Then
+          message := String(UTF8String(error.message))
+        Else
+          message := 'Output stream failed';
+        inStream.next.close(inStream.next);
+        Exit(FilterError('Encoding filter for ' + payload.path + ': ' + message));
+      End;
+    End;
+    Result := inStream.next.close(inStream.next);
+  Except
+    On E: Exception Do
+    Begin
+      inStream.next.close(inStream.next);
+      Result := FilterError('Encoding filter for ' + payload.path + ': ' + E.Message);
+    End;
+  End;
+End;
+
+Procedure StreamFree(inStream: PEncodingStream); Cdecl;
+Begin
+  inStream.data.Free;
+  Dispose(inStream);
+End;
+
+Function FilterStream(outStream: PPointer; inFilter: PEncodingFilter; inPayload: PPointer;
+  inSource: Pointer; inNext: PEncodingStream): Integer; Cdecl;
+Var
+  stream: PEncodingStream;
+Begin
+  Try
+    New(stream);
+    Try
+      stream.write := StreamWrite;
+      stream.close := StreamClose;
+      stream.free := StreamFree;
+      stream.next := inNext;
+      stream.payload := inPayload^;
+      stream.failed := False;
+      stream.data := TMemoryStream.Create;
+      outStream^ := stream;
+    Except
+      Dispose(stream);
+      Raise;
+    End;
+    Result := 0;
+  Except
+    On E: Exception Do
+      Result := FilterError('Encoding filter: ' + E.Message);
+  End;
+End;
+
+Procedure FilterCleanup(inFilter: PEncodingFilter; inPayload: Pointer); Cdecl;
+Var
+  payload: PFilterPayload;
+Begin
+  payload := PFilterPayload(inPayload);
+  If Assigned(payload) Then
+  Begin
+    payload.encoding.Free;
+    Dispose(payload);
+  End;
+End;
+
+Procedure RegisterWorkTreeEncodingFilter;
+Var
+  error: Pgit_error;
+Begin
+  {$MESSAGE WARN 'Remove the working-tree-encoding filter when libgit2 supports it natively'}
+  FillChar(EncodingFilter, SizeOf(EncodingFilter), 0);
+  EncodingFilter.version := 1;
+  EncodingFilter.attributes := FilterAttributes;
+  EncodingFilter.check := @FilterCheck;
+  EncodingFilter.stream := @FilterStream;
+  EncodingFilter.cleanup := @FilterCleanup;
+  If git_filter_register(FilterName, @EncodingFilter, 200) < 0 Then
+  Begin
+    error := git_error_last;
+    If Assigned(error) Then
+      Raise Exception.Create('Unable to register the working-tree-encoding filter: ' + String(UTF8String(error.message)));
+    Raise Exception.Create('Unable to register the working-tree-encoding filter');
+  End;
+End;
+
+Procedure UnregisterWorkTreeEncodingFilter;
+Var
+  error: Pgit_error;
+Begin
+  If git_filter_unregister(FilterName) < 0 Then
+  Begin
+    error := git_error_last;
+    If Assigned(error) Then
+      Raise Exception.Create('Unable to unregister the working-tree-encoding filter: ' + String(UTF8String(error.message)));
+    Raise Exception.Create('Unable to unregister the working-tree-encoding filter');
+  End;
+End;
+
+initialization
+  Overrides := TObjectList<TEncodingOverride>.Create(True);
+  OverrideLock := TCriticalSection.Create;
+
+finalization
+  OverrideLock.Free;
+  Overrides.Free;
+
+End.

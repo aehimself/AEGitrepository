@@ -78,7 +78,7 @@ Type
 
 Implementation
 
-Uses System.SysUtils, libgit2, AE.GitRepository.Libgit2Callbacks;
+Uses System.SysUtils, libgit2, AE.GitRepository.Libgit2Callbacks, AE.GitRepository.Encoding;
 
 //
 // TAEGitSubmodules
@@ -244,6 +244,7 @@ Begin
 
   If Assigned(LibGit2Repository) Then
   Begin
+    ClearWorkTreeEncodingOverrides(LibGit2Repository);
     git_repository_free(LibGit2Repository);
 
     _parentcontext.DoLibGit2Call('git_repository_free');
