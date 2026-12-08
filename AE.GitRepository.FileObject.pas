@@ -10,24 +10,28 @@ Unit AE.GitRepository.FileObject;
 
 Interface
 
-Uses AE.GitRepository.ContextedObject, AE.GitRepository.TypeDef, AE.Gitrepository.Context, AE.GitRepository.Diff;
+Uses AE.GitRepository.ContextedObject, AE.GitRepository.TypeDef, AE.Gitrepository.Context, AE.GitRepository.Diff, System.SysUtils;
 
 Type
   TAEGitRepositoryFile = Class(TAEGitRepositoryContextedObject)
   strict private
     _diff: TAEGitDiff;
+    _contentencoding: TEncoding;
     _gitpath: String;
     _originalcontent: String;
     _status: TAEGitFileStatus;
+    Function GetEffectiveContentEncoding(Var outOwned: Boolean): TEncoding;
+    Procedure SetContentEncoding(Const inEncoding: TEncoding);
   strict protected
     Function CacheDiffs: Boolean; Virtual;
     Function GetDiff: TAEGitDiff; Virtual;
-    Function GetDiffString: String; Virtual; Abstract;
+    Function GetDiffString(Const inEncoding: TEncoding): String; Virtual; Abstract;
     Function GetOriginalContent: String; Virtual;
-    Function InternalGetOriginalContent: String; Virtual; Abstract;
+    Function InternalGetOriginalContent(Const inEncoding: TEncoding): String; Virtual; Abstract;
   public
     Constructor Create(Const inContext: TAEGitRepositoryContext; Const inGitPath: String; Const inStatus: TAEGitFileStatus); ReIntroduce; Virtual;
     Destructor Destroy; Override;
+    Property ContentEncoding: TEncoding Read _contentencoding Write SetContentEncoding;
     Property Diff: TAEGitDiff Read GetDiff;
     Property GitPath: String Read _gitpath;
     Property OriginalContent: String Read GetOriginalContent;
@@ -36,7 +40,7 @@ Type
 
 Implementation
 
-Uses System.SysUtils;
+Uses libgit2;
 
 Constructor TAEGitRepositoryFile.Create(Const inContext: TAEGitRepositoryContext; Const inGitPath: String; Const inStatus: TAEGitFileStatus);
 Begin
@@ -60,22 +64,88 @@ Begin
 End;
 
 Function TAEGitRepositoryFile.GetDiff: TAEGitDiff;
+Var
+  patch, content: String;
+  encoding: TEncoding;
+  owned: Boolean;
 Begin
-  If Not _diff.IsCached Then
+  If Not _diff.IsCached Or Not Assigned(_contentencoding) Then
   Begin
-    _diff.AsString := Self.GetDiffString;
-    _diff.FullContent := Self.OriginalContent;
+    encoding := _contentencoding;
+    owned := False;
+
+    If Not Assigned(encoding) Then
+      encoding := GetEffectiveContentEncoding(owned);
+    Try
+      patch := Self.GetDiffString(encoding);
+      content := Self.OriginalContent;
+
+      _diff.FullContent := content;
+      _diff.AsString := patch;
+    Finally
+      If owned Then
+        FreeAndNil(encoding);
+    End;
   End;
 
   Result := _diff;
 End;
 
-Function TAEGitRepositoryFile.GetOriginalContent: String;
+Procedure TAEGitRepositoryFile.SetContentEncoding(Const inEncoding: TEncoding);
 Begin
-  If _originalcontent.IsEmpty Then
-    _originalcontent := InternalGetOriginalContent;
+  If _contentencoding = inEncoding Then
+    Exit;
 
-  Result := _originalcontent;
+  _contentencoding := inEncoding;
+  _originalcontent := '';
+
+  _diff.AsString := '';
+  _diff.FullContent := '';
+End;
+
+Function TAEGitRepositoryFile.GetEffectiveContentEncoding(Var outOwned: Boolean): TEncoding;
+Var
+  value: PAnsiChar;
+Begin
+  outOwned := False;
+
+  Context.HandleLibGit2Output('git_attr_cache_flush', git_attr_cache_flush(Context.Repository));
+  Context.HandleLibGit2Output('git_attr_get', git_attr_get(@value, Context.Repository, GIT_ATTR_CHECK_FILE_THEN_INDEX, PAnsiChar(UTF8String(_gitpath)), 'working-tree-encoding'));
+
+  If Context.HandleLibGit2Output('git_attr_has_value', git_attr_has_value(value)) Then
+  Begin
+    Result := TEncoding.GetEncoding(String(UTF8String(value)));
+
+    outOwned := True;
+  End
+  Else
+    Result := TEncoding.UTF8;
+End;
+
+Function TAEGitRepositoryFile.GetOriginalContent: String;
+Var
+  enc: TEncoding;
+  owned: Boolean;
+Begin
+  enc := _contentencoding;
+  owned := False;
+
+  If Not Assigned(enc) Then
+    enc := GetEffectiveContentEncoding(owned);
+  Try
+    If Not CacheDiffs Or Not Assigned(_contentencoding) Then
+      Result := InternalGetOriginalContent(enc)
+    Else
+    Begin
+      If _originalcontent.IsEmpty Then
+        _originalcontent := InternalGetOriginalContent(enc);
+
+      Result := _originalcontent;
+    End;
+  Finally
+    If owned Then
+      FreeAndNil(enc);
+  End;
 End;
 
 End.

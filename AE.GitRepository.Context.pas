@@ -43,7 +43,8 @@ Type
     Function GetDefaultRemoteName: String;
     Function GetSettings: TAEGitRepositorySettings;
     Function GetStashCommit(Const inStashHash: String): Pgit_commit;
-    Function HandleLibGit2Output(Const inMethod: String; Const inCommandResult: Integer; Const inAcceptableErrorCodes: TAEGitErrorCodes = []): Boolean;
+    Function HandleLibGit2Output(Const inMethod: String; Const inCommandResult: Integer; Const inAcceptableErrorCodes: TAEGitErrorCodes = []): Boolean; Overload;
+    Function HandleLibGit2Output(Const inMethod: String; Const inCommandResult: Boolean): Boolean; Overload;
     Function OidToString(Const inOid: Pgit_oid): String;
     Function Repository: Pgit_repository;
     Function StashIndexByHash(Const inStashHash: String): Integer;
@@ -133,6 +134,11 @@ Begin
 
     DoLibGit2Call('git_reflog_free');
   End;
+End;
+
+Function TAEGitRepositoryContextHelper.HandleLibGit2Output(Const inMethod: String; Const inCommandResult: Boolean): Boolean;
+Begin
+  Result := TAEGitRepositoryBaseAccess(Self As TAEGitRepositoryBase).HandleLibGit2Output(inMethod, inCommandResult);
 End;
 
 Function TAEGitRepositoryContextHelper.StashIndexByHash(Const inStashHash: String): Integer;

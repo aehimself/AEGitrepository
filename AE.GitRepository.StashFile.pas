@@ -10,7 +10,7 @@ Unit AE.GitRepository.StashFile;
 
 Interface
 
-Uses AE.GitRepository.CommitBasedFile, AE.GitRepository.TypeDef, AE.GitRepository.Context, libgit2;
+Uses AE.GitRepository.CommitBasedFile, AE.GitRepository.TypeDef, AE.GitRepository.Context, libgit2, System.SysUtils;
 
 Type
   TAEGitStashFile = Class(TAEGitCommitBasedFile)
@@ -18,15 +18,13 @@ Type
     _stashhash: String;
   strict protected
     Function GetCommit(Const inRepository: Pgit_repository): Pgit_commit; Override;
-    Function GetDiffString: String; Override;
-    Function InternalGetOriginalContent: String; Override;
+    Function GetDiffString(Const inEncoding: TEncoding): String; Override;
+    Function InternalGetOriginalContent(Const inEncoding: TEncoding): String; Override;
   public
     Constructor Create(Const inContext: TAEGitRepositoryContext; Const inGitPath: String; Const inStashHash: String; Const inStatus: TAEGitFileStatus); ReIntroduce; Virtual;
   End;
 
 Implementation
-
-Uses System.SysUtils;
 
 Constructor TAEGitStashFile.Create(Const inContext: TAEGitRepositoryContext; Const inGitPath: String; Const inStashHash: String; Const inStatus: TAEGitFileStatus);
 Begin
@@ -40,7 +38,7 @@ Begin
   Result := Context.GetStashCommit(_stashhash);
 End;
 
-Function TAEGitStashFile.InternalGetOriginalContent: String;
+Function TAEGitStashFile.InternalGetOriginalContent(Const inEncoding: TEncoding): String;
 Var
   stashcommit, parent: Pgit_commit;
   parenttree: Pgit_tree;
@@ -76,7 +74,7 @@ Begin
     Try
       Context.HandleLibGit2Output('git_commit_tree', git_commit_tree(@parenttree, parent));
       Try
-        Result := Self.GetFileContentFromTree(parenttree, Self.GitPath, Context.Repository);
+        Result := Self.GetFileContentFromTree(parenttree, Self.GitPath, Context.Repository, TEncoding.UTF8);
       Finally
         git_tree_free(parenttree);
 
@@ -94,7 +92,7 @@ Begin
   End;
 End;
 
-Function TAEGitStashFile.GetDiffString: String;
+Function TAEGitStashFile.GetDiffString(Const inEncoding: TEncoding): String;
 Var
   stashcommit, parent, parent0, parent1: Pgit_commit;
   stashtree, parenttree, parentTree0, parentTree1: Pgit_tree;
@@ -121,7 +119,7 @@ Begin
           Try
             Context.HandleLibGit2Output('git_commit_tree', git_commit_tree(@parentTree1, parent1));
             Try
-              Result := Self.GetPatchBetweenTrees(parentTree0, parentTree1, [Self.GitPath]);
+              Result := Self.GetPatchBetweenTrees(parentTree0, parentTree1, [Self.GitPath], TEncoding.UTF8);
             Finally
               git_tree_free(parentTree1);
 
@@ -154,7 +152,7 @@ Begin
         Try
           Context.HandleLibGit2Output('git_commit_tree', git_commit_tree(@parenttree, parent));
           Try
-            Result := Self.GetPatchBetweenTrees(nil, parenttree, [Self.GitPath]);
+            Result := Self.GetPatchBetweenTrees(nil, parenttree, [Self.GitPath], TEncoding.UTF8);
           Finally
             git_tree_free(parenttree);
 
@@ -170,7 +168,7 @@ Begin
       Begin
         Context.HandleLibGit2Output('git_commit_tree', git_commit_tree(@stashtree, stashcommit));
         Try
-          Result := Self.GetPatchBetweenTrees(nil, stashtree, [Self.GitPath]);
+          Result := Self.GetPatchBetweenTrees(nil, stashtree, [Self.GitPath], TEncoding.UTF8);
         Finally
           git_tree_free(stashtree);
 
@@ -188,7 +186,7 @@ Begin
           Try
             Context.HandleLibGit2Output('git_commit_tree', git_commit_tree(@stashtree, stashcommit));
             Try
-              Result := Self.GetPatchBetweenTrees(parenttree, stashtree, [Self.GitPath]);
+              Result := Self.GetPatchBetweenTrees(parenttree, stashtree, [Self.GitPath], TEncoding.UTF8);
             Finally
               git_tree_free(stashtree);
 

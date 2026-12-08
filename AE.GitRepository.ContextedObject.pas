@@ -10,18 +10,18 @@ Unit AE.GitRepository.ContextedObject;
 
 Interface
 
-Uses AE.GitRepository.Context, libgit2;
+Uses AE.GitRepository.Context, libgit2, System.SysUtils;
 
 Type
   TAEGitRepositoryContextedObject = Class
   strict private
     _context: TAEGitRepositoryContext;
   strict protected
-    Function GetBlobContent(Const inOid: Pgit_oid; Const inRepository: Pgit_repository): String;
-    Function GetFileContentFromTree(Const inTree: Pgit_tree; Const inGitPath: String; Const inRepository: Pgit_repository): String;
-    Function GetPatchBetweenTrees(Const inFromTree: Pgit_tree; Const inToTree: Pgit_tree; Const inFileNames: TArray<String>): String;
-    Function GetPatchFromCommit(Const inCommit: Pgit_commit; Const inFileNames: TArray<String>; Const inRepository: Pgit_repository): String;
-    Function GetPatchFromWorkTree(Const inFileNames: TArray<String>; Const inStagedPatch: Boolean): String;
+    Function GetBlobContent(Const inOid: Pgit_oid; Const inRepository: Pgit_repository; Const inEncoding: TEncoding = nil): String;
+    Function GetFileContentFromTree(Const inTree: Pgit_tree; Const inGitPath: String; Const inRepository: Pgit_repository; Const inEncoding: TEncoding = nil): String;
+    Function GetPatchBetweenTrees(Const inFromTree: Pgit_tree; Const inToTree: Pgit_tree; Const inFileNames: TArray<String>; Const inEncoding: TEncoding = nil): String;
+    Function GetPatchFromCommit(Const inCommit: Pgit_commit; Const inFileNames: TArray<String>; Const inRepository: Pgit_repository; Const inEncoding: TEncoding = nil): String;
+    Function GetPatchFromWorkTree(Const inFileNames: TArray<String>; Const inStagedPatch: Boolean; Const inEncoding: TEncoding = nil): String;
     Property Context: TAEGitRepositoryContext Read _context;
   public
     Constructor Create(Const inContext: TAEGitRepositoryContext); ReIntroduce; Virtual;
@@ -31,12 +31,88 @@ Implementation
 
 Uses AE.GitRepository.TypeDef;
 
-Function TAEGitRepositoryContextedObject.GetBlobContent(Const inOid: Pgit_oid; Const inRepository: Pgit_repository): String;
+Function DecodeBytes(Const inData: Pointer; Const inSize: NativeInt; Const inEncoding: TEncoding): String;
+Var
+  tb: TBytes;
+  enc: TEncoding;
+Begin
+  SetLength(tb, inSize);
+
+  If inSize > 0 Then
+    Move(inData^, tb[0], inSize);
+
+  enc := inEncoding;
+
+  If Not Assigned(enc) Then
+    enc := TEncoding.UTF8;
+
+  Result := enc.GetString(tb);
+End;
+
+Function DecodePatch(Const inBuffer: git_buf; Const inEncoding: TEncoding): String;
+Var
+  bytes, line: TBytes;
+  start, finish, size: NativeInt;
+  inhunk: Boolean;
+  encoding: TEncoding;
+  builder: TStringBuilder;
+Begin
+  If Not Assigned(inEncoding) Then
+  Begin
+    Result := DecodeBytes(inBuffer.ptr, NativeInt(inBuffer.size), nil);
+
+    Exit;
+  End;
+
+  size := NativeInt(inBuffer.size);
+  SetLength(bytes, size);
+
+  If size > 0 Then
+    Move(inBuffer.ptr^, bytes[0], size);
+
+  builder := TStringBuilder.Create;
+  Try
+    start := 0;
+    inhunk := False;
+
+    While start < size Do
+    Begin
+      finish := start;
+
+      While (finish < size) And (bytes[finish] <> 10) Do
+        Inc(finish);
+
+      If finish < size Then
+        Inc(finish);
+
+      SetLength(line, finish - start);
+      Move(bytes[start], line[0], finish - start);
+
+      If (Length(line) >= 11) And (CompareMem(@line[0], PAnsiChar(AnsiString('diff --git ')), 11)) Then
+        inhunk := False
+      Else If (Length(line) >= 3) And (CompareMem(@line[0], PAnsiChar(AnsiString('@@ ')), 3)) Then
+        inhunk := True;
+
+      If inhunk Then
+        encoding := inEncoding
+      Else
+        encoding := TEncoding.UTF8;
+        
+      builder.Append(encoding.GetString(line));
+      start := finish;
+    End;
+
+    Result := builder.ToString;
+  Finally
+    FreeAndNil(builder);
+  End;
+End;
+
+Function TAEGitRepositoryContextedObject.GetBlobContent(Const inOid: Pgit_oid; Const inRepository: Pgit_repository; Const inEncoding: TEncoding): String;
 Var
   blob: Pgit_blob;
   rawcontent: Pointer;
   rawsize: git_object_size_t;
-  content: UTF8String;
   a: Integer;
 Begin
   Result := '';
@@ -63,12 +139,7 @@ Begin
 
     Context.DoLibGit2Call('git_blob_rawsize');
 
-    SetLength(content, NativeInt(rawsize));
-
-    If rawsize > 0 Then
-      Move(rawcontent^, PAnsiChar(content)^, NativeInt(rawsize));
-
-    Result := String(content);
+    Result := DecodeBytes(rawcontent, NativeInt(rawsize), inEncoding);
   Finally
     git_blob_free(blob);
 
@@ -76,7 +147,7 @@ Begin
   End;
 End;
 
-Function TAEGitRepositoryContextedObject.GetFileContentFromTree(Const inTree: Pgit_tree; Const inGitPath: String; Const inRepository: Pgit_repository): String;
+Function TAEGitRepositoryContextedObject.GetFileContentFromTree(Const inTree: Pgit_tree; Const inGitPath: String; Const inRepository: Pgit_repository; Const inEncoding: TEncoding): String;
 Var
   entry: Pgit_tree_entry;
 Begin
@@ -98,7 +169,7 @@ Begin
 
     Context.DoLibGit2Call('git_tree_entry_type');
 
-    Result := Self.GetBlobContent(git_tree_entry_id(entry), inRepository);
+    Result := Self.GetBlobContent(git_tree_entry_id(entry), inRepository, inEncoding);
 
     Context.DoLibGit2Call('git_tree_entry_id');
   Finally
@@ -108,7 +179,7 @@ Begin
   End;
 End;
 
-Function TAEGitRepositoryContextedObject.GetPatchFromCommit(Const inCommit: Pgit_commit; Const inFileNames: TArray<String>; Const inRepository: Pgit_repository): String;
+Function TAEGitRepositoryContextedObject.GetPatchFromCommit(Const inCommit: Pgit_commit; Const inFileNames: TArray<String>; Const inRepository: Pgit_repository; Const inEncoding: TEncoding): String;
 Var
   parent: Pgit_commit;
   tree, parenttree: Pgit_tree;
@@ -163,7 +234,7 @@ Begin
       Try
         Context.HandleLibGit2Output('git_diff_to_buf', git_diff_to_buf(@buf, diff, GIT_DIFF_FORMAT_PATCH));
         Try
-          Result := String(UTF8String(buf.ptr));
+          Result := DecodePatch(buf, inEncoding);
         Finally
           git_buf_dispose(@buf);
 
@@ -196,7 +267,7 @@ Begin
   End;
 End;
 
-Function TAEGitRepositoryContextedObject.GetPatchFromWorkTree(Const inFileNames: TArray<String>; Const inStagedPatch: Boolean): String;
+Function TAEGitRepositoryContextedObject.GetPatchFromWorkTree(Const inFileNames: TArray<String>; Const inStagedPatch: Boolean; Const inEncoding: TEncoding): String;
 Var
   diff: Pgit_diff;
   buf: git_buf;
@@ -252,7 +323,7 @@ Begin
   Try
     Context.HandleLibGit2Output('git_diff_to_buf', git_diff_to_buf(@buf, diff, GIT_DIFF_FORMAT_PATCH));
     Try
-      Result := String(UTF8String(buf.ptr));
+      Result := DecodePatch(buf, inEncoding);
     Finally
       git_buf_dispose(@buf);
 
@@ -265,7 +336,7 @@ Begin
   End;
 End;
 
-Function TAEGitRepositoryContextedObject.GetPatchBetweenTrees(Const inFromTree: Pgit_tree; Const inToTree: Pgit_tree; Const inFileNames: TArray<String>): String;
+Function TAEGitRepositoryContextedObject.GetPatchBetweenTrees(Const inFromTree: Pgit_tree; Const inToTree: Pgit_tree; Const inFileNames: TArray<String>; Const inEncoding: TEncoding): String;
 Var
   diff: Pgit_diff;
   options: git_diff_options;
@@ -296,7 +367,7 @@ Begin
   Try
     Context.HandleLibGit2Output('git_diff_to_buf', git_diff_to_buf(@buf, diff, GIT_DIFF_FORMAT_PATCH));
     Try
-      Result := String(UTF8String(buf.ptr));
+      Result := DecodePatch(buf, inEncoding);
     Finally
       git_buf_dispose(@buf);
 

@@ -34,7 +34,8 @@ Type
     Procedure SplitBranchName(Var outBranchName: String; Var outRemote: String);
     Function AuthCallback(outGitCredential: PPgit_credential; inURL, inUserName: PAnsiChar; inAllowedTypes: TAEGitAuthTypes): Integer;
     Function CurrentBranchName: String;
-    Function HandleLibGit2Output(Const inMethod: String; Const inCommandResult: Integer; Const inAcceptableErrorCodes: TAEGitErrorCodes = []): Boolean;
+    Function HandleLibGit2Output(Const inMethod: String; Const inCommandResult: Integer; Const inAcceptableErrorCodes: TAEGitErrorCodes = []): Boolean; Overload;
+    Function HandleLibGit2Output(Const inMethod: String; Const inCommandResult: Boolean): Boolean; Overload;
     Function ResolveConflictsManually(Const inFileName, inConflictedContent: String): Boolean; Virtual;
     Function SolveConflicts: Boolean;
     Property CommitDecoCache: TAEGitCommitDecorationCache Read GetCommitDecorationCache;
@@ -519,6 +520,20 @@ Begin
     RefreshCommitDecoCache;
 
   Result := _commitdecorationcache;
+End;
+
+Function TAEGitRepositoryBase.HandleLibGit2Output(Const inMethod: String; Const inCommandResult: Boolean): Boolean;
+Var
+  ec: TAEGitErrorCode;
+Begin
+  If inCommandResult Then
+    ec := geTrue
+  Else
+    ec := geFalse;
+
+  DoLibGit2Call(inMethod, ec);
+
+  Result := inCommandResult;
 End;
 
 Procedure TAEGitRepositoryBase.RefreshSubmodules;

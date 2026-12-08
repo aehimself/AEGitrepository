@@ -10,21 +10,19 @@ Unit AE.GitRepository.CommitBasedFile;
 
 Interface
 
-Uses AE.GitRepository.FileObject, AE.GitRepository.TypeDef, AE.GitRepository.Context, libgit2;
+Uses AE.GitRepository.FileObject, AE.GitRepository.TypeDef, AE.GitRepository.Context, libgit2, System.SysUtils;
 
 Type
   TAEGitCommitBasedFile = Class(TAEGitRepositoryFile)
   strict protected
     Function GetCommit(Const inRepository: Pgit_repository): Pgit_commit; Virtual; Abstract;
-    Function GetDiffString: String; Override;
-    Function InternalGetOriginalContent: String; Override;
+    Function GetDiffString(Const inEncoding: TEncoding): String; Override;
+    Function InternalGetOriginalContent(Const inEncoding: TEncoding): String; Override;
   End;
 
 Implementation
 
-Uses System.SysUtils;
-
-Function TAEGitCommitBasedFile.GetDiffString: String;
+Function TAEGitCommitBasedFile.GetDiffString(Const inEncoding: TEncoding): String;
 Var
   commit: Pgit_commit;
 Begin
@@ -32,7 +30,7 @@ Begin
 
   commit := Self.GetCommit(Context.Repository);
   Try
-    Result := Self.GetPatchFromCommit(commit, [Self.GitPath], Context.Repository);
+    Result := Self.GetPatchFromCommit(commit, [Self.GitPath], Context.Repository, TEncoding.UTF8);
   Finally
     git_commit_free(commit);
 
@@ -40,7 +38,7 @@ Begin
   End;
 End;
 
-Function TAEGitCommitBasedFile.InternalGetOriginalContent: String;
+Function TAEGitCommitBasedFile.InternalGetOriginalContent(Const inEncoding: TEncoding): String;
 Var
   commit, parent: Pgit_commit;
   parenttree: Pgit_tree;
@@ -61,7 +59,7 @@ Begin
     Try
       Context.HandleLibGit2Output('git_commit_tree', git_commit_tree(@parenttree, parent));
       Try
-        Result := Self.GetFileContentFromTree(parenttree, Self.GitPath, Context.Repository);
+        Result := Self.GetFileContentFromTree(parenttree, Self.GitPath, Context.Repository, TEncoding.UTF8);
       Finally
         git_tree_free(parenttree);
 
