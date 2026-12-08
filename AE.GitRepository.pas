@@ -42,7 +42,7 @@ Type
 
 Implementation
 
-Uses libgit2, System.SysUtils, AE.GitRepository.Exception, System.IOUtils, AE.GitRepository.Libgit2Callbacks;
+Uses libgit2, System.SysUtils, AE.GitRepository.Exception, AE.GitRepository.Libgit2Callbacks;
 
 Procedure TAEGitRepository.Clone(Const inRepository, inLocalFolder: String);
 Var
@@ -139,12 +139,9 @@ Var
     tmp := inConflictedContent.IndexOf(#10, a);
 
     If tmp > -1 Then
-    Begin
-      a := tmp;
-
-      If a < inConflictedContent.Length - 1 Then
-        Inc(a);
-    End;
+      a := tmp + 1
+    Else
+      a := inConflictedContent.Length;
   End;
 Begin
   Result := False;
@@ -156,7 +153,7 @@ Begin
     _onmergeconflict(inFileName, buf, Result);
 
     If Result Then
-      TFile.WriteAllText(inFileName, buf);
+      WriteConflictContent(inFileName, buf);
 
     Exit;
   End;
@@ -175,14 +172,18 @@ Begin
     a := theirindex;
 
     ourindex := inConflictedContent.IndexOf(ours, theirindex);
-    separatorindex := inConflictedContent.IndexOf(separator, ourindex);
-    theirindex := inConflictedContent.IndexOf(theirs, separatorindex);
+    separatorindex := -1;
+    theirindex := -1;
+    If ourindex >= 0 Then
+      separatorindex := inConflictedContent.IndexOf(separator, ourindex);
+    If separatorindex >= 0 Then
+      theirindex := inConflictedContent.IndexOf(theirs, separatorindex);
 
     If (ourindex = -1) Or (separatorindex = -1) Or (theirindex = -1) Then
     Begin
       buf := buf + inConflictedContent.Substring(a, inConflictedContent.Length - a);
 
-      TFile.WriteAllText(inFileName, buf);
+      WriteConflictContent(inFileName, buf);
 
       Break;
     End;

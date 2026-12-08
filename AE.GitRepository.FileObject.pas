@@ -20,7 +20,6 @@ Type
     _gitpath: String;
     _originalcontent: String;
     _status: TAEGitFileStatus;
-    Function GetEffectiveContentEncoding(Var outOwned: Boolean): TEncoding;
     Procedure SetContentEncoding(Const inEncoding: TEncoding);
   strict protected
     Function CacheDiffs: Boolean; Virtual;
@@ -31,6 +30,7 @@ Type
   public
     Constructor Create(Const inContext: TAEGitRepositoryContext; Const inGitPath: String; Const inStatus: TAEGitFileStatus); ReIntroduce; Virtual;
     Destructor Destroy; Override;
+    Function GetEffectiveContentEncoding(Var outOwned: Boolean): TEncoding;
     Property ContentEncoding: TEncoding Read _contentencoding Write SetContentEncoding;
     Property Diff: TAEGitDiff Read GetDiff;
     Property GitPath: String Read _gitpath;
@@ -108,6 +108,9 @@ Var
   value: PAnsiChar;
 Begin
   outOwned := False;
+
+  If Assigned(_contentencoding) Then
+    Exit(_contentencoding);
 
   Context.HandleLibGit2Output('git_attr_cache_flush', git_attr_cache_flush(Context.Repository));
   Context.HandleLibGit2Output('git_attr_get', git_attr_get(@value, Context.Repository, GIT_ATTR_CHECK_FILE_THEN_INDEX, PAnsiChar(UTF8String(_gitpath)), 'working-tree-encoding'));
