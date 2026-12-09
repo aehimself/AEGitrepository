@@ -23,6 +23,7 @@ Type
     _settings: TAEGitRepositorySettings;
     _stashes: TAEGitStashes;
     _worktree: TAEGitWorkTree;
+    Function GetConflictBlobEncoding(Const inGitPath: String): TEncoding;
     Function GetConflictWorkTreePath(Const inGitPath: String): String;
     Procedure StageResolvedConflict(Const inIndex: Pgit_index; Const inGitPath: String);
     Function GetCommitDecorationCache: TAEGitCommitDecorationCache;
@@ -56,7 +57,7 @@ Type
 Implementation
 
 Uses System.IOUtils, AE.GitRepository.Exception, System.Generics.Collections, AE.GitRepository.Commit,
-     AE.GitRepository.Encoding;
+     AE.GitRepository.Encoding, AE.GitRepository.WorkTreeFile;
 
 Function TAEGitRepositoryBase.HandleLibGit2Output(Const inMethod: String; Const inCommandResult: Integer; Const inAcceptableErrorCodes: TAEGitErrorCodes = []): Boolean;
 Var
@@ -553,6 +554,16 @@ Begin
   _worktree.Clear;
 End;
 
+Function TAEGitRepositoryBase.GetConflictBlobEncoding(Const inGitPath: String): TEncoding;
+Var
+  wtfile: TAEGitWorkTreeFile;
+Begin
+  For wtfile In _worktree.Files(inGitPath) Do
+    If Assigned(wtfile.ContentEncoding) Then
+      Exit(wtfile.ContentEncoding);
+  Result := nil;
+End;
+
 Function TAEGitRepositoryBase.GetConflictWorkTreePath(Const inGitPath: String): String;
 Var
   workdir: PAnsiChar;
@@ -575,9 +586,15 @@ Var
   buffer: Pointer;
   size: NativeUInt;
   empty: Byte;
+  encoding: TEncoding;
 Begin
   gitpath := UTF8String(inGitPath);
-  bytes := TEncoding.UTF8.GetBytes(inContent);
+  encoding := GetConflictBlobEncoding(inGitPath);
+  If Not Assigned(encoding) Then
+    encoding := TEncoding.UTF8;
+  bytes := encoding.GetBytes(inContent);
+  If encoding.GetString(bytes) <> inContent Then
+    Raise EEncodingError.Create('Conflict content cannot be represented in the selected encoding');
   empty := 0;
   buffer := @empty;
   size := Length(bytes);
@@ -632,7 +649,7 @@ Var
   hasconflicts, resolved: Boolean;
   logcode: TAEGitErrorCode;
   gitpath, content: String;
-  bytes: TBytes;
+  encoding: TEncoding;
 Begin
   Result := True;
 
@@ -668,10 +685,8 @@ Begin
         Try
           resolved := mergeresult.automergeable <> 0;
 
-          SetLength(bytes, NativeInt(mergeresult.len));
-          If mergeresult.len > 0 Then
-            Move(mergeresult.ptr^, bytes[0], NativeInt(mergeresult.len));
-          content := TEncoding.UTF8.GetString(bytes);
+          encoding := GetConflictBlobEncoding(gitpath);
+          content := DecodeGitBytes(mergeresult.ptr, NativeInt(mergeresult.len), encoding);
 
           If resolved Then
           Begin

@@ -30,7 +30,7 @@ Begin
 
   commit := Self.GetCommit(Context.Repository);
   Try
-    Result := Self.GetPatchFromCommit(commit, [Self.GitPath], Context.Repository, TEncoding.UTF8);
+    Result := Self.GetPatchFromCommit(commit, [Self.GitPath], Context.Repository, inEncoding);
   Finally
     git_commit_free(commit);
 
@@ -59,7 +59,7 @@ Begin
     Try
       Context.HandleLibGit2Output('git_commit_tree', git_commit_tree(@parenttree, parent));
       Try
-        Result := Self.GetFileContentFromTree(parenttree, Self.GitPath, Context.Repository, TEncoding.UTF8);
+        Result := Self.GetFileContentFromTree(parenttree, Self.GitPath, Context.Repository, inEncoding);
       Finally
         git_tree_free(parenttree);
 

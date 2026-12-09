@@ -31,7 +31,7 @@ Uses libgit2;
 
 Function TAEGitWorkTreeFile.GetDiffString(Const inEncoding: TEncoding): String;
 Begin
-  Result := Self.GetPatchFromWorkTree([Self.GitPath], Self.Status In AEGITSTAGEDFILESTATUSES, TEncoding.UTF8);
+  Result := Self.GetPatchFromWorkTree([Self.GitPath], Self.Status In AEGITSTAGEDFILESTATUSES, inEncoding);
 End;
 
 Function TAEGitWorkTreeFile.OverridesWorkTreeEncoding: Boolean;
@@ -52,7 +52,7 @@ Begin
   Begin
     Context.HandleLibGit2Output('git_revparse_single', git_revparse_single(@headtree, Context.Repository, 'HEAD^{tree}'));
     Try
-      Result := Self.GetFileContentFromTree(Pgit_tree(headtree), Self.GitPath, Context.Repository, TEncoding.UTF8);
+      Result := Self.GetFileContentFromTree(Pgit_tree(headtree), Self.GitPath, Context.Repository, inEncoding);
     Finally
       git_object_free(headtree);
 
@@ -69,7 +69,7 @@ Begin
     Context.DoLibGit2Call('git_index_get_bypath');
 
     If Assigned(entry) Then
-      Result := Self.GetBlobContent(@entry.id, Context.Repository, TEncoding.UTF8);
+      Result := Self.GetBlobContent(@entry.id, Context.Repository, inEncoding);
   Finally
     git_index_free(index);
 

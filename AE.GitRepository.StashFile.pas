@@ -74,7 +74,7 @@ Begin
     Try
       Context.HandleLibGit2Output('git_commit_tree', git_commit_tree(@parenttree, parent));
       Try
-        Result := Self.GetFileContentFromTree(parenttree, Self.GitPath, Context.Repository, TEncoding.UTF8);
+        Result := Self.GetFileContentFromTree(parenttree, Self.GitPath, Context.Repository, inEncoding);
       Finally
         git_tree_free(parenttree);
 
@@ -119,7 +119,7 @@ Begin
           Try
             Context.HandleLibGit2Output('git_commit_tree', git_commit_tree(@parentTree1, parent1));
             Try
-              Result := Self.GetPatchBetweenTrees(parentTree0, parentTree1, [Self.GitPath], TEncoding.UTF8);
+              Result := Self.GetPatchBetweenTrees(parentTree0, parentTree1, [Self.GitPath], inEncoding);
             Finally
               git_tree_free(parentTree1);
 
@@ -152,7 +152,7 @@ Begin
         Try
           Context.HandleLibGit2Output('git_commit_tree', git_commit_tree(@parenttree, parent));
           Try
-            Result := Self.GetPatchBetweenTrees(nil, parenttree, [Self.GitPath], TEncoding.UTF8);
+            Result := Self.GetPatchBetweenTrees(nil, parenttree, [Self.GitPath], inEncoding);
           Finally
             git_tree_free(parenttree);
 
@@ -168,7 +168,7 @@ Begin
       Begin
         Context.HandleLibGit2Output('git_commit_tree', git_commit_tree(@stashtree, stashcommit));
         Try
-          Result := Self.GetPatchBetweenTrees(nil, stashtree, [Self.GitPath], TEncoding.UTF8);
+          Result := Self.GetPatchBetweenTrees(nil, stashtree, [Self.GitPath], inEncoding);
         Finally
           git_tree_free(stashtree);
 
@@ -186,7 +186,7 @@ Begin
           Try
             Context.HandleLibGit2Output('git_commit_tree', git_commit_tree(@stashtree, stashcommit));
             Try
-              Result := Self.GetPatchBetweenTrees(parenttree, stashtree, [Self.GitPath], TEncoding.UTF8);
+              Result := Self.GetPatchBetweenTrees(parenttree, stashtree, [Self.GitPath], inEncoding);
             Finally
               git_tree_free(stashtree);
 

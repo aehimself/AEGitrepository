@@ -16,6 +16,9 @@ Type
   TAEGitRepositoryContextedObject = Class
   strict private
     _context: TAEGitRepositoryContext;
+    Function DecodePatch(Const inBuffer: git_buf; Const inDiff: Pgit_diff; Const inRepository: Pgit_repository; Const inEncoding: TEncoding; Const inWorkTreePatch: Boolean): String;
+    Function GetDiffFileEncoding(Const inFile: git_diff_file; Const inRepository: Pgit_repository; Const inEncoding: TEncoding): TEncoding;
+    Function GetPatchString(Const inDiff: Pgit_diff; Const inRepository: Pgit_repository; Const inEncoding: TEncoding; Const inWorkTreePatch: Boolean = False): String;
   strict protected
     Function GetBlobContent(Const inOid: Pgit_oid; Const inRepository: Pgit_repository; Const inEncoding: TEncoding = nil): String;
     Function GetFileContentFromTree(Const inTree: Pgit_tree; Const inGitPath: String; Const inRepository: Pgit_repository; Const inEncoding: TEncoding = nil): String;
@@ -29,41 +32,17 @@ Type
 
 Implementation
 
-Uses AE.GitRepository.TypeDef;
+Uses AE.GitRepository.TypeDef, AE.GitRepository.Encoding;
 
-Function DecodeBytes(Const inData: Pointer; Const inSize: NativeInt; Const inEncoding: TEncoding): String;
-Var
-  tb: TBytes;
-  enc: TEncoding;
-Begin
-  SetLength(tb, inSize);
-
-  If inSize > 0 Then
-    Move(inData^, tb[0], inSize);
-
-  enc := inEncoding;
-
-  If Not Assigned(enc) Then
-    enc := TEncoding.UTF8;
-
-  Result := enc.GetString(tb);
-End;
-
-Function DecodePatch(Const inBuffer: git_buf; Const inEncoding: TEncoding): String;
+Function TAEGitRepositoryContextedObject.DecodePatch(Const inBuffer: git_buf; Const inDiff: Pgit_diff; Const inRepository: Pgit_repository; Const inEncoding: TEncoding; Const inWorkTreePatch: Boolean): String;
 Var
   bytes, line: TBytes;
-  start, finish, size: NativeInt;
-  inhunk: Boolean;
-  encoding: TEncoding;
+  start, finish, size, patchindex: NativeInt;
+  inhunk, encodingsresolved: Boolean;
+  oldencoding, newencoding: TEncoding;
+  delta: Pgit_diff_delta;
   builder: TStringBuilder;
 Begin
-  If Not Assigned(inEncoding) Then
-  Begin
-    Result := DecodeBytes(inBuffer.ptr, NativeInt(inBuffer.size), nil);
-
-    Exit;
-  End;
-
   size := NativeInt(inBuffer.size);
   SetLength(bytes, size);
 
@@ -73,7 +52,11 @@ Begin
   builder := TStringBuilder.Create;
   Try
     start := 0;
+    patchindex := -1;
     inhunk := False;
+    encodingsresolved := False;
+    oldencoding := TEncoding.UTF8;
+    newencoding := TEncoding.UTF8;
 
     While start < size Do
     Begin
@@ -89,16 +72,53 @@ Begin
       Move(bytes[start], line[0], finish - start);
 
       If (Length(line) >= 11) And (CompareMem(@line[0], PAnsiChar(AnsiString('diff --git ')), 11)) Then
-        inhunk := False
+      Begin
+        Inc(patchindex);
+        inhunk := False;
+        encodingsresolved := False;
+      End
       Else If (Length(line) >= 3) And (CompareMem(@line[0], PAnsiChar(AnsiString('@@ ')), 3)) Then
+      Begin
+        If patchindex < 0 Then
+          Raise EEncodingError.Create('Patch hunk has no file header');
+        If Not encodingsresolved Then
+        Begin
+          delta := git_diff_get_delta(inDiff, patchindex);
+          Context.DoLibGit2Call('git_diff_get_delta');
+          If Not Assigned(delta) Then
+            Raise EEncodingError.Create('Missing diff entry');
+          oldencoding := GetDiffFileEncoding(delta.old_file, inRepository, inEncoding);
+          If inWorkTreePatch Then
+            newencoding := TEncoding.UTF8
+          Else
+            newencoding := GetDiffFileEncoding(delta.new_file, inRepository, inEncoding);
+          encodingsresolved := True;
+        End;
         inhunk := True;
+        builder.Append(TEncoding.UTF8.GetString(line));
+        start := finish;
+        Continue;
+      End;
 
-      If inhunk Then
-        encoding := inEncoding
+      If inhunk And (Length(line) > 0) And (line[0] In [Ord(' '), Ord('+'), Ord('-')]) Then
+      Begin
+        builder.Append(Char(line[0]));
+        If Length(line) > 1 Then
+        Begin
+          If inWorkTreePatch And (line[0] = Ord('+')) Then
+          Begin
+            builder.Append(DecodeGitBytes(@line[1], Length(line) - 1));
+            start := finish;
+            Continue;
+          End
+          Else If line[0] = Ord('+') Then
+            builder.Append(newencoding.GetString(line, 1, Length(line) - 1))
+          Else
+            builder.Append(oldencoding.GetString(line, 1, Length(line) - 1));
+        End;
+      End
       Else
-        encoding := TEncoding.UTF8;
-        
-      builder.Append(encoding.GetString(line));
+        builder.Append(TEncoding.UTF8.GetString(line));
       start := finish;
     End;
 
@@ -139,7 +159,7 @@ Begin
 
     Context.DoLibGit2Call('git_blob_rawsize');
 
-    Result := DecodeBytes(rawcontent, NativeInt(rawsize), inEncoding);
+    Result := DecodeGitBytes(rawcontent, NativeInt(rawsize), inEncoding);
   Finally
     git_blob_free(blob);
 
@@ -179,6 +199,47 @@ Begin
   End;
 End;
 
+Function TAEGitRepositoryContextedObject.GetDiffFileEncoding(Const inFile: git_diff_file;
+  Const inRepository: Pgit_repository; Const inEncoding: TEncoding): TEncoding;
+Var
+  blob: Pgit_blob;
+  rawcontent: Pointer;
+  rawsize: git_object_size_t;
+Begin
+  Result := inEncoding;
+  If Not Assigned(Result) Then
+    Result := TEncoding.UTF8;
+  If (inFile.mode = GIT_FILEMODE_COMMIT) Or (git_oid_is_zero(@inFile.id) <> 0) Then
+    Exit;
+
+  Context.HandleLibGit2Output('git_blob_lookup', git_blob_lookup(@blob, inRepository, @inFile.id));
+  Try
+    rawcontent := git_blob_rawcontent(blob);
+    Context.DoLibGit2Call('git_blob_rawcontent');
+    rawsize := git_blob_rawsize(blob);
+    Context.DoLibGit2Call('git_blob_rawsize');
+    Result := GetGitBytesEncoding(rawcontent, NativeInt(rawsize), inEncoding);
+  Finally
+    git_blob_free(blob);
+    Context.DoLibGit2Call('git_blob_free');
+  End;
+End;
+
+Function TAEGitRepositoryContextedObject.GetPatchString(Const inDiff: Pgit_diff; Const inRepository: Pgit_repository; Const inEncoding: TEncoding; Const inWorkTreePatch: Boolean): String;
+Var
+  buf: git_buf;
+Begin
+  FillChar(buf, SizeOf(buf), 0);
+  Context.HandleLibGit2Output('git_diff_to_buf', git_diff_to_buf(@buf, inDiff, GIT_DIFF_FORMAT_PATCH));
+  Try
+    Result := DecodePatch(buf, inDiff, inRepository, inEncoding, inWorkTreePatch);
+  Finally
+    git_buf_dispose(@buf);
+
+    Context.DoLibGit2Call('git_buf_dispose');
+  End;
+End;
+
 Function TAEGitRepositoryContextedObject.GetPatchFromCommit(Const inCommit: Pgit_commit; Const inFileNames: TArray<String>; Const inRepository: Pgit_repository; Const inEncoding: TEncoding): String;
 Var
   parent: Pgit_commit;
@@ -186,7 +247,6 @@ Var
   parentcount: Cardinal;
   diff: Pgit_diff;
   options: git_diff_options;
-  buf: git_buf;
   utffilenames: TArray<UTF8String>;
   filenames: TArray<PAnsiChar>;
   a: Integer;
@@ -195,8 +255,6 @@ Begin
 
   If Not Assigned(inCommit) Then
     Exit;
-
-  FillChar(buf, SizeOf(buf), 0);
 
   Context.HandleLibGit2Output('git_diff_options_init', git_diff_options_init(@options, GIT_DIFF_OPTIONS_VERSION));
 
@@ -232,14 +290,7 @@ Begin
     Try
       Context.HandleLibGit2Output('git_diff_tree_to_tree', git_diff_tree_to_tree(@diff, inRepository, parenttree, tree, @options));
       Try
-        Context.HandleLibGit2Output('git_diff_to_buf', git_diff_to_buf(@buf, diff, GIT_DIFF_FORMAT_PATCH));
-        Try
-          Result := DecodePatch(buf, inEncoding);
-        Finally
-          git_buf_dispose(@buf);
-
-          Context.DoLibGit2Call('git_buf_dispose');
-        End;
+        Result := GetPatchString(diff, inRepository, inEncoding);
       Finally
         git_diff_free(diff);
 
@@ -270,7 +321,6 @@ End;
 Function TAEGitRepositoryContextedObject.GetPatchFromWorkTree(Const inFileNames: TArray<String>; Const inStagedPatch: Boolean; Const inEncoding: TEncoding): String;
 Var
   diff: Pgit_diff;
-  buf: git_buf;
   head: Pgit_object;
   tree: Pgit_tree;
   options: git_diff_options;
@@ -278,8 +328,6 @@ Var
   filenames: TArray<PAnsiChar>;
   a: Integer;
 Begin
-  FillChar(buf, SizeOf(buf), 0);
-
   Context.HandleLibGit2Output('git_diff_options_init', git_diff_options_init(@options, GIT_DIFF_OPTIONS_VERSION));
 
   options.flags := GIT_DIFF_INCLUDE_UNTRACKED Or GIT_DIFF_RECURSE_UNTRACKED_DIRS Or GIT_DIFF_SHOW_UNTRACKED_CONTENT;
@@ -321,14 +369,7 @@ Begin
     Context.HandleLibGit2Output('git_diff_index_to_workdir', git_diff_index_to_workdir(@diff, Context.Repository, nil, @options));
 
   Try
-    Context.HandleLibGit2Output('git_diff_to_buf', git_diff_to_buf(@buf, diff, GIT_DIFF_FORMAT_PATCH));
-    Try
-      Result := DecodePatch(buf, inEncoding);
-    Finally
-      git_buf_dispose(@buf);
-
-      Context.DoLibGit2Call('git_buf_dispose');
-    End;
+    Result := GetPatchString(diff, Context.Repository, inEncoding, Not inStagedPatch);
   Finally
     git_diff_free(diff);
 
@@ -340,14 +381,11 @@ Function TAEGitRepositoryContextedObject.GetPatchBetweenTrees(Const inFromTree: 
 Var
   diff: Pgit_diff;
   options: git_diff_options;
-  buf: git_buf;
   utffilenames: TArray<UTF8String>;
   filenames: TArray<PAnsiChar>;
   a: NativeInt;
 Begin
   Result := '';
-
-  FillChar(buf, SizeOf(buf), 0);
 
   Context.HandleLibGit2Output('git_diff_options_init', git_diff_options_init(@options, GIT_DIFF_OPTIONS_VERSION));
 
@@ -365,14 +403,7 @@ Begin
 
   Context.HandleLibGit2Output('git_diff_tree_to_tree', git_diff_tree_to_tree(@diff, Context.Repository, inFromTree, inToTree, @options));
   Try
-    Context.HandleLibGit2Output('git_diff_to_buf', git_diff_to_buf(@buf, diff, GIT_DIFF_FORMAT_PATCH));
-    Try
-      Result := DecodePatch(buf, inEncoding);
-    Finally
-      git_buf_dispose(@buf);
-
-      Context.DoLibGit2Call('git_buf_dispose');
-    End;
+    Result := GetPatchString(diff, Context.Repository, inEncoding);
   Finally
     git_diff_free(diff);
 

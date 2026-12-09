@@ -69,26 +69,14 @@ End;
 Function TAEGitRepositoryFile.GetDiff: TAEGitDiff;
 Var
   patch, content: String;
-  encoding: TEncoding;
-  owned: Boolean;
 Begin
   If Not _diff.IsCached Or Not Assigned(_contentencoding) Then
   Begin
-    encoding := _contentencoding;
-    owned := False;
+    patch := Self.GetDiffString(_contentencoding);
+    content := Self.OriginalContent;
 
-    If Not Assigned(encoding) Then
-      encoding := GetEffectiveContentEncoding(owned);
-    Try
-      patch := Self.GetDiffString(encoding);
-      content := Self.OriginalContent;
-
-      _diff.FullContent := content;
-      _diff.AsString := patch;
-    Finally
-      If owned Then
-        FreeAndNil(encoding);
-    End;
+    _diff.FullContent := content;
+    _diff.AsString := patch;
   End;
 
   Result := _diff;
@@ -136,28 +124,15 @@ Begin
 End;
 
 Function TAEGitRepositoryFile.GetOriginalContent: String;
-Var
-  enc: TEncoding;
-  owned: Boolean;
 Begin
-  enc := _contentencoding;
-  owned := False;
+  If Not CacheDiffs Or Not Assigned(_contentencoding) Then
+    Result := InternalGetOriginalContent(_contentencoding)
+  Else
+  Begin
+    If _originalcontent.IsEmpty Then
+      _originalcontent := InternalGetOriginalContent(_contentencoding);
 
-  If Not Assigned(enc) Then
-    enc := GetEffectiveContentEncoding(owned);
-  Try
-    If Not CacheDiffs Or Not Assigned(_contentencoding) Then
-      Result := InternalGetOriginalContent(enc)
-    Else
-    Begin
-      If _originalcontent.IsEmpty Then
-        _originalcontent := InternalGetOriginalContent(enc);
-
-      Result := _originalcontent;
-    End;
-  Finally
-    If owned Then
-      FreeAndNil(enc);
+    Result := _originalcontent;
   End;
 End;
 

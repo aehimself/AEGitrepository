@@ -17,6 +17,8 @@ Procedure SetWorkTreeEncodingOverride(Const inOwner: TObject; Const inRepository
   Const inPath: String; Const inEncoding: TEncoding);
 Procedure ClearWorkTreeEncodingOverrides(Const inRepository: Pgit_repository);
 Function GetWorkTreeEncoding(Const inName: String): TEncoding;
+Function GetGitBytesEncoding(Const inData: Pointer; Const inSize: NativeInt; Const inEncoding: TEncoding = nil): TEncoding;
+Function DecodeGitBytes(Const inData: Pointer; Const inSize: NativeInt; Const inEncoding: TEncoding = nil): String;
 
 Implementation
 
@@ -55,6 +57,7 @@ Type
     path: String;
     mode: Integer;
     utf16bom: Boolean;
+    overrideencoding: Boolean;
   End;
 
   TEncodingOverride = Class
@@ -80,6 +83,84 @@ Var
   EncodingFilter: TEncodingFilter;
   Overrides: TObjectList<TEncodingOverride>;
   OverrideLock: TCriticalSection;
+
+Function EqualBytes(Const left, right: TBytes): Boolean;
+Begin
+  Result := Length(left) = Length(right);
+  If Result And (Length(left) > 0) Then
+    Result := CompareMem(@left[0], @right[0], Length(left));
+End;
+
+Function TryDecodeBytes(Const inBytes: TBytes; Const inEncoding: TEncoding; Out outText: String): Boolean;
+Begin
+  Try
+    outText := inEncoding.GetString(inBytes);
+    Result := EqualBytes(inBytes, inEncoding.GetBytes(outText));
+  Except
+    On E: EEncodingError Do
+      Result := False;
+  End;
+End;
+
+Function IsLegacyUTF8BOM(Const inBytes: TBytes; Const inEncoding: TEncoding): Boolean;
+Var
+  text: String;
+  encoded: TBytes;
+Begin
+  Result := False;
+  If (Length(inBytes) < 3) Or (inBytes[0] <> $EF) Or (inBytes[1] <> $BB) Or (inBytes[2] <> $BF) Then
+    Exit;
+  If Not TryDecodeBytes(inBytes, TEncoding.UTF8, text) Then
+    Exit;
+  Try
+    encoded := inEncoding.GetBytes(text);
+    Result := inEncoding.GetString(encoded) <> text;
+  Except
+    On E: EEncodingError Do
+      Result := True;
+  End;
+End;
+
+Function ResolveGitEncoding(Const inBytes: TBytes; Const inEncoding: TEncoding; Out outText: String): TEncoding;
+Begin
+  Result := inEncoding;
+  If Not Assigned(Result) Then
+    Result := TEncoding.UTF8;
+
+  If TryDecodeBytes(inBytes, Result, outText) Then
+    Exit;
+  If (Result.CodePage <> TEncoding.UTF8.CodePage) And
+    TryDecodeBytes(inBytes, TEncoding.UTF8, outText) Then
+    Exit(TEncoding.UTF8);
+  If (Result.CodePage <> TEncoding.Default.CodePage) And
+    TryDecodeBytes(inBytes, TEncoding.Default, outText) Then
+    Exit(TEncoding.Default);
+
+  Raise EEncodingError.Create('Content cannot be decoded without losing data');
+End;
+
+Function GetGitBytesEncoding(Const inData: Pointer; Const inSize: NativeInt; Const inEncoding: TEncoding): TEncoding;
+Var
+  bytes: TBytes;
+  text: String;
+Begin
+  SetLength(bytes, inSize);
+  If inSize > 0 Then
+    Move(inData^, bytes[0], inSize);
+
+  Result := ResolveGitEncoding(bytes, inEncoding, text);
+End;
+
+Function DecodeGitBytes(Const inData: Pointer; Const inSize: NativeInt; Const inEncoding: TEncoding): String;
+Var
+  bytes: TBytes;
+Begin
+  SetLength(bytes, inSize);
+  If inSize > 0 Then
+    Move(inData^, bytes[0], inSize);
+
+  ResolveGitEncoding(bytes, inEncoding, Result);
+End;
 
 Function FilterError(Const inMessage: String): Integer;
 Begin
@@ -195,6 +276,7 @@ Begin
     Try
       payload.path := path;
       payload.mode := git_filter_source_mode(inSource);
+      payload.overrideencoding := found;
       If found Then
         payload.encoding := TEncoding.GetEncoding(codepage)
       Else
@@ -204,12 +286,6 @@ Begin
         payload.encoding := GetWorkTreeEncoding(name);
       End;
 
-      If (payload.encoding.CodePage = TEncoding.UTF8.CodePage) And Not payload.utf16bom Then
-      Begin
-        payload.encoding.Free;
-        Dispose(payload);
-        Exit;
-      End;
       outPayload^ := payload;
       Result := 0;
     Except
@@ -223,27 +299,10 @@ Begin
   End;
 End;
 
-Function EqualBytes(Const left, right: TBytes): Boolean;
-Begin
-  Result := Length(left) = Length(right);
-  If Result And (Length(left) > 0) Then
-    Result := CompareMem(@left[0], @right[0], Length(left));
-End;
-
-Function IsValidUTF8(Const inBytes: TBytes): Boolean;
-Begin
-  Try
-    Result := EqualBytes(inBytes, TEncoding.UTF8.GetBytes(TEncoding.UTF8.GetString(inBytes)));
-  Except
-    On E: EEncodingError Do
-      Result := False;
-  End;
-End;
-
 Function ConvertContent(Const inPayload: PFilterPayload; Const inBytes: TBytes): TBytes;
 Var
   encoding: TEncoding;
-  bytes, roundtrip: TBytes;
+  bytes: TBytes;
   text: String;
   bom: Integer;
 Begin
@@ -251,6 +310,10 @@ Begin
     Exit(nil);
 
   encoding := inPayload.encoding;
+  If Not inPayload.overrideencoding And (encoding.CodePage = TEncoding.UTF8.CodePage) Then
+    Exit(Copy(inBytes));
+  If Not inPayload.overrideencoding And IsLegacyUTF8BOM(inBytes, encoding) Then
+    Exit(Copy(inBytes));
   bom := 0;
   If inPayload.mode = GIT_FILTER_TO_ODB Then
   Begin
@@ -268,27 +331,20 @@ Begin
         ((inBytes[0] = $FE) And (inBytes[1] = $FF))) Then
         Raise EEncodingError.Create('A byte order mark is not allowed for UTF-16LE or UTF-16BE');
 
-    text := encoding.GetString(inBytes, bom, Length(inBytes) - bom);
-    bytes := Copy(inBytes, bom, Length(inBytes) - bom);
-    roundtrip := encoding.GetBytes(text);
-    If Not EqualBytes(bytes, roundtrip) Then
-      Raise EEncodingError.Create('Input cannot be converted without losing data');
+    If Length(inBytes) = bom Then
+      text := ''
+    Else
+      text := DecodeGitBytes(@inBytes[bom], Length(inBytes) - bom, encoding);
     Result := TEncoding.UTF8.GetBytes(text);
     If TEncoding.UTF8.GetString(Result) <> text Then
       Raise EEncodingError.Create('Input contains invalid Unicode');
   End
   Else
   Begin
-    If Not IsValidUTF8(inBytes) Then
-    Begin
-      text := encoding.GetString(inBytes);
-      If Not EqualBytes(inBytes, encoding.GetBytes(text)) Then
-        Raise EEncodingError.Create('Legacy repository content cannot be decoded without losing data');
-      Exit(Copy(inBytes));
-    End;
-    text := TEncoding.UTF8.GetString(inBytes);
-    If Not EqualBytes(inBytes, TEncoding.UTF8.GetBytes(text)) Then
-      Raise EEncodingError.Create('Invalid UTF-8 in repository content');
+    If inPayload.overrideencoding Then
+      text := DecodeGitBytes(@inBytes[0], Length(inBytes), encoding)
+    Else
+      text := DecodeGitBytes(@inBytes[0], Length(inBytes));
     bytes := encoding.GetBytes(text);
     If encoding.GetString(bytes) <> text Then
       Raise EEncodingError.Create('Content cannot be represented in the working tree encoding');
