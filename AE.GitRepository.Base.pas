@@ -43,8 +43,9 @@ Type
     Function ResolveConflictsManually(Const inFileName, inConflictedContent: String): Boolean; Virtual;
     Function SolveConflicts: Boolean;
     Procedure WriteConflictContent(Const inGitPath, inContent: String);
+    Procedure SetLibGit2Repository(Const inRepository: Pgit_repository);
     Property CommitDecoCache: TAEGitCommitDecorationCache Read GetCommitDecorationCache;
-    Property LibGit2Repository: Pgit_repository Read _repo Write _repo;
+    Property LibGit2Repository: Pgit_repository Read _repo Write SetLibGit2Repository;
   public
     Constructor Create; ReIntroduce; Virtual;
     Destructor Destroy; Override;
@@ -531,7 +532,7 @@ Begin
 
     DoLibGit2Call('git_repository_free');
 
-    _repo := nil;
+    LibGit2Repository := nil;
   End;
 
   FreeAndNil(_worktree);
@@ -542,6 +543,20 @@ Begin
   FreeAndNil(_branches);
 
   inherited;
+End;
+
+Procedure TAEGitRepositoryBase.SetLibGit2Repository(Const inRepository: Pgit_repository);
+Begin
+  If _repo = inRepository Then
+    Exit;
+
+  If Assigned(_repo) Then
+    UnregisterWorkTreeEncodingContext(_repo);
+
+  _repo := inRepository;
+
+  If Assigned(_repo) Then
+    RegisterWorkTreeEncodingContext(_repo, Self);
 End;
 
 Procedure TAEGitRepositoryBase.DoLibGit2Call(Const inMethod: String; Const inErrorCode: TAEGitErrorCode = geOK);

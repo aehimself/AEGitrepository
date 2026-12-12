@@ -48,16 +48,23 @@ Uses libgit2, System.SysUtils, AE.GitRepository.Exception, AE.GitRepository.Libg
 Procedure TAEGitRepository.Clone(Const inRepository, inLocalFolder: String);
 Var
   cloneoptions: git_clone_options;
+  newrepository: Pgit_repository;
 Begin
   If Assigned(LibGit2Repository) Then
     Self.CloseGitRepository;
+
+  RegisterWorkTreeEncodingFilter(Self);
 
   git_clone_options_init(@cloneoptions, GIT_CLONE_OPTIONS_VERSION);
 
   cloneoptions.fetch_opts.callbacks.payload := Self;
   cloneoptions.fetch_opts.callbacks.credentials := LibGit2AuthCallback;
 
-  HandleLibGit2Output('git_clone', git_clone(@LibGit2Repository, PAnsiChar(UTF8String(inRepository)), PAnsiChar(UTF8String(inLocalFolder)), @cloneoptions));
+  newrepository := nil;
+
+  HandleLibGit2Output('git_clone', git_clone(@newrepository, PAnsiChar(UTF8String(inRepository)), PAnsiChar(UTF8String(inLocalFolder)), @cloneoptions));
+
+  LibGit2Repository := newrepository;
 
   _repodir := inLocalFolder;
 End;
@@ -107,21 +114,37 @@ Begin
 End;
 
 Procedure TAEGitRepository.Init(Const inRepository: String; Const inIsBare: Boolean);
+Var
+  newrepository: Pgit_repository;
 Begin
   If Assigned(LibGit2Repository) Then
     Self.CloseGitRepository;
 
-  HandleLibGit2Output('git_repository_init', git_repository_init(@LibGit2Repository, PAnsiChar(UTF8String(inRepository)), Ord(inIsBare)));
+  RegisterWorkTreeEncodingFilter(Self);
+
+  newrepository := nil;
+
+  HandleLibGit2Output('git_repository_init', git_repository_init(@newrepository, PAnsiChar(UTF8String(inRepository)), Ord(inIsBare)));
+
+  LibGit2Repository := newrepository;
 
   _repodir := inRepository;
 End;
 
 Procedure TAEGitRepository.OpenGitRepository;
+Var
+  newrepository: Pgit_repository;
 Begin
   If Assigned(LibGit2Repository) Then
     Raise EAEGitException.Create('A repository is already open!');
 
-  HandleLibGit2Output('git_repository_open', git_repository_open(@LibGit2Repository, PAnsiChar(UTF8String(_repodir))));
+  RegisterWorkTreeEncodingFilter(Self);
+
+  newrepository := nil;
+
+  HandleLibGit2Output('git_repository_open', git_repository_open(@newrepository, PAnsiChar(UTF8String(_repodir))));
+
+  LibGit2Repository := newrepository;
 End;
 
 Procedure TAEGitRepository.RefreshSubmodules;
@@ -244,10 +267,9 @@ End;
 
 initialization
   InitLibGit2;
-  RegisterWorkTreeEncodingFilter;
 
 finalization
-  UnregisterWorkTreeEncodingFilter;
+  UnregisterWorkTreeEncodingFilter(nil);
   ShutdownLibgit2;
 
 End.

@@ -9,10 +9,12 @@ Unit AE.GitRepository.Encoding;
 
 Interface
 
-Uses libgit2, System.SysUtils;
+Uses libgit2, AE.GitRepository.Context, System.SysUtils;
 
-Procedure RegisterWorkTreeEncodingFilter;
-Procedure UnregisterWorkTreeEncodingFilter;
+Procedure RegisterWorkTreeEncodingFilter(Const inContext: TAEGitRepositoryContext);
+Procedure UnregisterWorkTreeEncodingFilter(Const inContext: TAEGitRepositoryContext);
+Procedure RegisterWorkTreeEncodingContext(Const inRepository: Pgit_repository; Const inContext: TAEGitRepositoryContext);
+Procedure UnregisterWorkTreeEncodingContext(Const inRepository: Pgit_repository);
 Procedure SetWorkTreeEncodingOverride(Const inOwner: TObject; Const inRepository: Pgit_repository;
   Const inPath: String; Const inEncoding: TEncoding);
 Procedure ClearWorkTreeEncodingOverrides(Const inRepository: Pgit_repository);
@@ -55,6 +57,7 @@ Type
   TFilterPayload = Record
     encoding: TEncoding;
     repository: Pgit_repository;
+    context: TAEGitRepositoryContext;
     path: String;
     mode: Integer;
     utf16bom: Boolean;
@@ -67,6 +70,13 @@ Type
     workdir: String;
     path: String;
     codepage: Cardinal;
+  End;
+
+  // libgit2 only hands the repository pointer to the filter callbacks, so the
+  // repository -> context mapping is required to reach the logging helpers.
+  TEncodingContext = Class
+    repository: Pgit_repository;
+    context: TAEGitRepositoryContext;
   End;
 
 Function git_filter_register(Const name: PAnsiChar; filter: PEncodingFilter; priority: Integer): Integer; Cdecl; External libgit2_dll;
@@ -82,8 +92,70 @@ Const
 
 Var
   EncodingFilter: TEncodingFilter;
+  EncodingFilterContext: TAEGitRepositoryContext;
+  FilterRegistered: Boolean;
   Overrides: TObjectList<TEncodingOverride>;
+  Contexts: TObjectList<TEncodingContext>;
   OverrideLock: TCriticalSection;
+
+Procedure LogLibGit2Call(Const inContext: TAEGitRepositoryContext; Const inMethod: String);
+Begin
+  If Assigned(inContext) Then
+    inContext.DoLibGit2Call(inMethod);
+End;
+
+Function HandleGitOutput(Const inContext: TAEGitRepositoryContext; Const inMethod: String; Const inCommandResult: Integer): Boolean;
+Begin
+  If Assigned(inContext) Then
+  Begin
+    Result := inContext.HandleLibGit2Output(inMethod, inCommandResult);
+
+    Exit;
+  End;
+
+  Result := inCommandResult >= 0;
+
+  If Not Result Then
+    Raise EEncodingError.Create('Unable to read indexed content');
+End;
+
+Function HandleGitBool(Const inContext: TAEGitRepositoryContext; Const inMethod: String; Const inCommandResult: Boolean): Boolean;
+Begin
+  If Assigned(inContext) Then
+  Begin
+    Result := inContext.HandleLibGit2Bool(inMethod, inCommandResult);
+
+    Exit;
+  End;
+
+  Result := inCommandResult;
+End;
+
+Function FindWorkTreeEncodingContext(Const inRepository: Pgit_repository): TAEGitRepositoryContext;
+Var
+  i: Integer;
+Begin
+  Result := nil;
+
+  If Not Assigned(inRepository) Then
+    Exit;
+
+  OverrideLock.Acquire;
+  Try
+    For i := 0 To Contexts.Count - 1 Do
+      If Contexts[i].repository = inRepository Then
+      Begin
+        Result := Contexts[i].context;
+
+        Break;
+      End;
+
+    If Not Assigned(Result) Then
+      Result := EncodingFilterContext;
+  Finally
+    OverrideLock.Release;
+  End;
+End;
 
 Function EqualBytes(Const left, right: TBytes): Boolean;
 Begin
@@ -178,9 +250,11 @@ Begin
   ResolveGitEncoding(bytes, inEncoding, Result);
 End;
 
-Function FilterError(Const inMessage: String): Integer;
+Function FilterError(Const inContext: TAEGitRepositoryContext; Const inMessage: String): Integer;
 Begin
   git_error_set_str(GIT_ERROR_FILTER, PAnsiChar(UTF8String(inMessage)));
+
+  LogLibGit2Call(inContext, 'git_error_set_str');
 
   Result := -1;
 End;
@@ -220,8 +294,11 @@ Procedure SetWorkTreeEncodingOverride(Const inOwner: TObject; Const inRepository
   Const inPath: String; Const inEncoding: TEncoding);
 Var
   item: TEncodingOverride;
+  context: TAEGitRepositoryContext;
   i: Integer;
 Begin
+  context := FindWorkTreeEncodingContext(inRepository);
+
   OverrideLock.Acquire;
   Try
     For i := Overrides.Count - 1 DownTo 0 Do
@@ -236,7 +313,11 @@ Begin
       item.repository := inRepository;
 
       If Assigned(inRepository) Then
+      Begin
         item.workdir := String(UTF8String(git_repository_workdir(inRepository)));
+
+        LogLibGit2Call(context, 'git_repository_workdir');
+      End;
 
       item.path := inPath;
       item.codepage := inEncoding.CodePage;
@@ -253,19 +334,32 @@ Var
   payload: PFilterPayload;
   value: PAnsiChar;
   repository: Pgit_repository;
+  context: TAEGitRepositoryContext;
   name, path, normalized, workdir: String;
   codepage: Cardinal;
   i: Integer;
-  found: Boolean;
+  found, hasvalue: Boolean;
 Begin
   Result := GIT_PASSTHROUGH;
+  context := nil;
   Try
-    path := String(UTF8String(git_filter_source_path(inSource)));
     repository := git_filter_source_repo(inSource);
+    context := FindWorkTreeEncodingContext(repository);
+
+    LogLibGit2Call(context, 'git_filter_source_repo');
+
+    path := String(UTF8String(git_filter_source_path(inSource)));
+
+    LogLibGit2Call(context, 'git_filter_source_path');
+
     workdir := '';
 
     If Assigned(repository) Then
+    Begin
       workdir := String(UTF8String(git_repository_workdir(repository)));
+
+      LogLibGit2Call(context, 'git_repository_workdir');
+    End;
 
     found := False;
     codepage := 0;
@@ -291,7 +385,9 @@ Begin
 
     If Not found Then
     Begin
-      If Not git_attr_has_value(value) Then
+      hasvalue := HandleGitBool(context, 'git_attr_has_value', git_attr_has_value(value));
+
+      If Not hasvalue Then
         Exit;
 
       name := String(UTF8String(value));
@@ -304,8 +400,11 @@ Begin
     Try
       payload.path := path;
       payload.repository := repository;
+      payload.context := context;
       payload.mode := git_filter_source_mode(inSource);
       payload.overrideencoding := found;
+
+      LogLibGit2Call(context, 'git_filter_source_mode');
 
       If found Then
         payload.encoding := TEncoding.GetEncoding(codepage)
@@ -328,7 +427,7 @@ Begin
     End;
   Except
     On E: Exception Do
-      Result := FilterError('Encoding filter for ' + path + ': ' + E.Message);
+      Result := FilterError(context, 'Encoding filter for ' + path + ': ' + E.Message);
   End;
 End;
 
@@ -339,38 +438,28 @@ Var
   blob: Pgit_blob;
   rawsize: git_object_size_t;
   i, j: Integer;
-  error: Pgit_error;
   textattr, eolattr: PAnsiChar;
-
-  Procedure CheckGitResult(Const inResult: Integer);
-  Begin
-    If inResult >= 0 Then
-      Exit;
-
-    error := git_error_last;
-
-    If Assigned(error) Then
-      Raise EEncodingError.Create(String(UTF8String(error.message)))
-    Else
-      Raise EEncodingError.Create('Unable to read indexed content');
-  End;
-
+  textvalue: Integer;
 Begin
   Result := False;
 
   If Not Assigned(inPayload.repository) Then
     Exit;
 
-  CheckGitResult(git_repository_index(@index, inPayload.repository));
+  HandleGitOutput(inPayload.context, 'git_repository_index', git_repository_index(@index, inPayload.repository));
   Try
     entry := git_index_get_bypath(index, PAnsiChar(UTF8String(inPayload.path)), 0);
+
+    LogLibGit2Call(inPayload.context, 'git_index_get_bypath');
 
     If Not Assigned(entry) Then
       Exit;
 
-    CheckGitResult(git_blob_lookup(@blob, inPayload.repository, @entry.id));
+    HandleGitOutput(inPayload.context, 'git_blob_lookup', git_blob_lookup(@blob, inPayload.repository, @entry.id));
     Try
       rawsize := git_blob_rawsize(blob);
+
+      LogLibGit2Call(inPayload.context, 'git_blob_rawsize');
 
       If rawsize > NativeUInt(Length(inBytes)) Then
         Exit;
@@ -378,7 +467,11 @@ Begin
       SetLength(outBytes, Integer(rawsize));
 
       If rawsize > 0 Then
+      Begin
         Move(git_blob_rawcontent(blob)^, outBytes[0], Integer(rawsize));
+
+        LogLibGit2Call(inPayload.context, 'git_blob_rawcontent');
+      End;
 
       If EqualBytes(inBytes, outBytes) Then
       Begin
@@ -387,11 +480,15 @@ Begin
         Exit;
       End;
 
-      CheckGitResult(git_attr_get(@textattr, inPayload.repository, GIT_ATTR_CHECK_FILE_THEN_INDEX, PAnsiChar(UTF8String(inPayload.path)), 'text'));
+      HandleGitOutput(inPayload.context, 'git_attr_get', git_attr_get(@textattr, inPayload.repository, GIT_ATTR_CHECK_FILE_THEN_INDEX, PAnsiChar(UTF8String(inPayload.path)), 'text'));
 
-      CheckGitResult(git_attr_get(@eolattr, inPayload.repository, GIT_ATTR_CHECK_FILE_THEN_INDEX, PAnsiChar(UTF8String(inPayload.path)), 'eol'));
+      HandleGitOutput(inPayload.context, 'git_attr_get', git_attr_get(@eolattr, inPayload.repository, GIT_ATTR_CHECK_FILE_THEN_INDEX, PAnsiChar(UTF8String(inPayload.path)), 'eol'));
 
-      If (git_attr_value(textattr) <> GIT_ATTR_VALUE_TRUE) And ((git_attr_value(textattr) = GIT_ATTR_VALUE_FALSE) Or Not git_attr_has_value(eolattr) Or
+      textvalue := git_attr_value(textattr);
+
+      LogLibGit2Call(inPayload.context, 'git_attr_value');
+
+      If (textvalue <> GIT_ATTR_VALUE_TRUE) And ((textvalue = GIT_ATTR_VALUE_FALSE) Or Not HandleGitBool(inPayload.context, 'git_attr_has_value', git_attr_has_value(eolattr)) Or
         (Not SameText(String(UTF8String(eolattr)), 'lf') And Not SameText(String(UTF8String(eolattr)), 'crlf'))) Then
         Exit;
 
@@ -413,9 +510,13 @@ Begin
       Result := (i = Length(inBytes)) And (j = Length(outBytes));
     Finally
       git_blob_free(blob);
+
+      LogLibGit2Call(inPayload.context, 'git_blob_free');
     End;
   Finally
     git_index_free(index);
+
+    LogLibGit2Call(inPayload.context, 'git_index_free');
   End;
 End;
 
@@ -507,6 +608,14 @@ Begin
   End;
 End;
 
+Function StreamContext(Const inStream: PEncodingStream): TAEGitRepositoryContext;
+Begin
+  Result := nil;
+
+  If Assigned(inStream) And Assigned(inStream.payload) Then
+    Result := PFilterPayload(inStream.payload).context;
+End;
+
 Function StreamWrite(inStream: PEncodingStream; Const inBuffer: PAnsiChar; inLength: NativeUInt): Integer; Cdecl;
 Begin
   Try
@@ -522,7 +631,7 @@ Begin
     Begin
       inStream.failed := True;
 
-      Result := FilterError('Encoding filter: ' + E.Message);
+      Result := FilterError(StreamContext(inStream), 'Encoding filter: ' + E.Message);
     End;
   End;
 End;
@@ -540,7 +649,7 @@ Begin
     Begin
       inStream.next.close(inStream.next);
 
-      Result := FilterError('Encoding filter for ' + payload.path + ': input stream failed');
+      Result := FilterError(payload.context, 'Encoding filter for ' + payload.path + ': input stream failed');
 
       Exit;
     End;
@@ -563,6 +672,8 @@ Begin
       Begin
         error := git_error_last;
 
+        LogLibGit2Call(payload.context, 'git_error_last');
+
         If Assigned(error) Then
           msg := String(UTF8String(error.message))
         Else
@@ -570,7 +681,7 @@ Begin
 
         inStream.next.close(inStream.next);
 
-        Result := FilterError('Encoding filter for ' + payload.path + ': ' + msg);
+        Result := FilterError(payload.context, 'Encoding filter for ' + payload.path + ': ' + msg);
 
         Exit;
       End;
@@ -582,7 +693,7 @@ Begin
     Begin
       inStream.next.close(inStream.next);
 
-      Result := FilterError('Encoding filter for ' + payload.path + ': ' + E.Message);
+      Result := FilterError(payload.context, 'Encoding filter for ' + payload.path + ': ' + E.Message);
     End;
   End;
 End;
@@ -597,7 +708,13 @@ End;
 Function FilterStream(outStream: PPointer; inFilter: PEncodingFilter; inPayload: PPointer; inSource: Pointer; inNext: PEncodingStream): Integer; Cdecl;
 Var
   stream: PEncodingStream;
+  context: TAEGitRepositoryContext;
 Begin
+  context := nil;
+
+  If Assigned(inPayload) And Assigned(inPayload^) Then
+    context := PFilterPayload(inPayload^).context;
+
   Try
     New(stream);
     Try
@@ -619,7 +736,7 @@ Begin
     Result := 0;
   Except
     On E: Exception Do
-      Result := FilterError('Encoding filter: ' + E.Message);
+      Result := FilterError(context, 'Encoding filter: ' + E.Message);
   End;
 End;
 
@@ -637,10 +754,17 @@ Begin
   End;
 End;
 
-Procedure RegisterWorkTreeEncodingFilter;
+Procedure RegisterWorkTreeEncodingFilter(Const inContext: TAEGitRepositoryContext);
 Var
   error: Pgit_error;
+  commandresult: Integer;
 Begin
+  If Assigned(inContext) Then
+    EncodingFilterContext := inContext;
+
+  If FilterRegistered Then
+    Exit;
+
   {$MESSAGE 'Remove the working-tree-encoding filter when libgit2 supports it natively'}
 
   FillChar(EncodingFilter, SizeOf(EncodingFilter), 0);
@@ -651,7 +775,11 @@ Begin
   EncodingFilter.stream := @FilterStream;
   EncodingFilter.cleanup := @FilterCleanup;
 
-  If git_filter_register(FilterName, @EncodingFilter, 200) < 0 Then
+  commandresult := git_filter_register(FilterName, @EncodingFilter, 200);
+
+  If Assigned(inContext) Then
+    inContext.HandleLibGit2Output('git_filter_register', commandresult)
+  Else If commandresult < 0 Then
   Begin
     error := git_error_last;
 
@@ -660,13 +788,23 @@ Begin
     Else
       Raise Exception.Create('Unable to register the working-tree-encoding filter');
   End;
+
+  FilterRegistered := commandresult >= 0;
 End;
 
-Procedure UnregisterWorkTreeEncodingFilter;
+Procedure UnregisterWorkTreeEncodingFilter(Const inContext: TAEGitRepositoryContext);
 Var
   error: Pgit_error;
+  commandresult: Integer;
 Begin
-  If git_filter_unregister(FilterName) < 0 Then
+  If Not FilterRegistered Then
+    Exit;
+
+  commandresult := git_filter_unregister(FilterName);
+
+  If Assigned(inContext) Then
+    inContext.HandleLibGit2Output('git_filter_unregister', commandresult)
+  Else If commandresult < 0 Then
   Begin
     error := git_error_last;
 
@@ -675,14 +813,86 @@ Begin
     Else
       Raise Exception.Create('Unable to unregister the working-tree-encoding filter');
   End;
+
+  FilterRegistered := commandresult >= 0;
+End;
+
+Procedure RegisterWorkTreeEncodingContext(Const inRepository: Pgit_repository; Const inContext: TAEGitRepositoryContext);
+Var
+  item: TEncodingContext;
+  i: Integer;
+Begin
+  If Not Assigned(inRepository) Or Not Assigned(inContext) Then
+    Exit;
+
+  OverrideLock.Acquire;
+  Try
+    For i := Contexts.Count - 1 DownTo 0 Do
+      If Contexts[i].repository = inRepository Then
+        Contexts.Delete(i);
+
+    item := TEncodingContext.Create;
+
+    item.repository := inRepository;
+    item.context := inContext;
+
+    Contexts.Add(item);
+
+    EncodingFilterContext := inContext;
+
+    If Not FilterRegistered Then
+      RegisterWorkTreeEncodingFilter(inContext);
+  Finally
+    OverrideLock.Release;
+  End;
+End;
+
+Procedure UnregisterWorkTreeEncodingContext(Const inRepository: Pgit_repository);
+Var
+  context: TAEGitRepositoryContext;
+  i: Integer;
+Begin
+  If Not Assigned(inRepository) Then
+    Exit;
+
+  context := nil;
+
+  OverrideLock.Acquire;
+  Try
+    For i := Contexts.Count - 1 DownTo 0 Do
+      If Contexts[i].repository = inRepository Then
+      Begin
+        context := Contexts[i].context;
+
+        Contexts.Delete(i);
+      End;
+
+    If EncodingFilterContext = context Then
+    Begin
+      If Contexts.Count > 0 Then
+        EncodingFilterContext := Contexts[0].context
+      Else
+        EncodingFilterContext := nil;
+    End;
+
+    If (Contexts.Count = 0) And FilterRegistered Then
+      UnregisterWorkTreeEncodingFilter(context);
+  Finally
+    OverrideLock.Release;
+  End;
 End;
 
 initialization
   Overrides := TObjectList<TEncodingOverride>.Create(True);
+  Contexts := TObjectList<TEncodingContext>.Create(True);
   OverrideLock := TCriticalSection.Create;
 
 finalization
+  If FilterRegistered Then
+    UnregisterWorkTreeEncodingFilter(nil);
+
   OverrideLock.Free;
+  Contexts.Free;
   Overrides.Free;
 
 End.
