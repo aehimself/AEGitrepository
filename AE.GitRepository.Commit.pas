@@ -823,8 +823,8 @@ Var
   i: Integer;
 Begin
   Result := False;
-
   foundoldhead := False;
+
   newprefix := TList<String>.Create;
   Try
     Context.HandleLibGit2Output('git_revwalk_new', git_revwalk_new(@walk, Context.Repository));
@@ -966,6 +966,7 @@ Begin
   If Not remotechanged And Not localchanged Then
   Begin
     Self.Loaded := True;
+
     Exit;
   End;
 

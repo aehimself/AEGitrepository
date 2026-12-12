@@ -188,6 +188,7 @@ Begin
       BuildFullDiff(_diff.Replace(#13#10, #10).Split([#10]), output, bookmarks);
 
       outBookmarks := bookmarks.ToArray;
+
       Result := String.Join(sLineBreak, output.ToArray);
     Finally
       FreeAndNil(bookmarks);
@@ -207,6 +208,7 @@ Var
   prefix: Char;
 Begin
   line := inOriginalContent.Replace(#13#10, #10);
+
   If line.EndsWith(#10) Then
     line := line.Substring(0, line.Length - 1);
 
@@ -261,10 +263,12 @@ Begin
       inOutput.Add(' ' + original[position]);
 
       Inc(position);
+
       Inc(newposition);
     End;
 
     Inc(ioLine);
+
     oldseen := 0;
     newseen := 0;
     inchange := False;
@@ -275,6 +279,7 @@ Begin
         Raise EAEGitException.Create('Invalid diff: unexpected end of hunk!');
 
       line := inLines[ioLine];
+
       Inc(ioLine);
 
       If line.StartsWith('\') Then
@@ -293,6 +298,7 @@ Begin
       Else If Not inchange Then
       Begin
         inBookmarks.Add(inOutput.Count + 1);
+
         inchange := True;
       End;
 
@@ -302,12 +308,14 @@ Begin
           Raise EAEGitException.Create('Diff can not be applied: diff line ' + ioLine.ToString + ' does not match original line ' + (position + 1).ToString + '!');
 
         Inc(position);
+
         Inc(oldseen);
       End;
 
       If prefix <> '-' Then
       Begin
         Inc(newseen);
+
         Inc(newposition);
       End;
 

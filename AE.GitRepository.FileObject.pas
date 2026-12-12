@@ -61,6 +61,7 @@ Destructor TAEGitRepositoryFile.Destroy;
 Begin
   If OverridesWorkTreeEncoding Then
     SetWorkTreeEncodingOverride(Self, nil, '', nil);
+
   FreeAndNil(_diff);
 
   inherited;
@@ -89,6 +90,7 @@ Begin
 
   If OverridesWorkTreeEncoding Then
     SetWorkTreeEncodingOverride(Self, Context.Repository, _gitpath, inEncoding);
+
   _contentencoding := inEncoding;
   _originalcontent := '';
 
@@ -108,19 +110,22 @@ Begin
   outOwned := False;
 
   If Assigned(_contentencoding) Then
-    Exit(_contentencoding);
-
-  Context.HandleLibGit2Output('git_attr_cache_flush', git_attr_cache_flush(Context.Repository));
-  Context.HandleLibGit2Output('git_attr_get', git_attr_get(@value, Context.Repository, GIT_ATTR_CHECK_FILE_THEN_INDEX, PAnsiChar(UTF8String(_gitpath)), 'working-tree-encoding'));
-
-  If Context.HandleLibGit2Output('git_attr_has_value', git_attr_has_value(value)) Then
-  Begin
-    Result := GetWorkTreeEncoding(String(UTF8String(value)));
-
-    outOwned := True;
-  End
+    Result := _contentencoding
   Else
-    Result := TEncoding.UTF8;
+  Begin
+    Context.HandleLibGit2Output('git_attr_cache_flush', git_attr_cache_flush(Context.Repository));
+
+    Context.HandleLibGit2Output('git_attr_get', git_attr_get(@value, Context.Repository, GIT_ATTR_CHECK_FILE_THEN_INDEX, PAnsiChar(UTF8String(_gitpath)), 'working-tree-encoding'));
+
+    If Context.HandleLibGit2Bool('git_attr_has_value', git_attr_has_value(value)) Then
+    Begin
+      Result := GetWorkTreeEncoding(String(UTF8String(value)));
+
+      outOwned := True;
+    End
+    Else
+      Result := TEncoding.UTF8;
+  End;
 End;
 
 Function TAEGitRepositoryFile.GetOriginalContent: String;

@@ -70,6 +70,7 @@ Begin
   Context.HandleLibGit2Output('git_remote_delete', git_remote_delete(Context.Repository, PAnsiChar(UTF8String(_name))));
 
   Context.RefreshBranches;
+
   Context.RefreshRemotes;
 End;
 
@@ -83,7 +84,7 @@ Var
   name: String;
   upstreamremote: git_buf;
   ref: Pgit_reference;
-  checkedout: Integer;
+  checkedout: Boolean;
 Begin
   branches := nil;
   candidates := nil;
@@ -91,20 +92,22 @@ Begin
     If inPruneStaleLocalBranches Then
     Begin
       candidates := TList<String>.Create;
+
       branches := (Context As TAEGitRepositoryBase).Branches;
+
       branches.Refresh;
 
       For name In branches.Names Do
       Begin
         branch := branches[name];
-        If Not branch.Local Then
-          Continue;
-        If branch.ConfiguredRemoteName.IsEmpty Then
+
+        If Not branch.Local Or branch.ConfiguredRemoteName.IsEmpty Then
           Continue;
 
         upstreamremote := Default(git_buf);
         Try
           Context.HandleLibGit2Output('git_branch_upstream_remote', git_branch_upstream_remote(@upstreamremote, Context.Repository, PAnsiChar(UTF8String('refs/heads/' + name))));
+
           If String(UTF8String(upstreamremote.ptr)) = _name Then
             candidates.Add(name);
         Finally
@@ -143,27 +146,20 @@ Begin
         For name In candidates Do
         Begin
           branch := branches[name];
-          If Not branch.Local Then
-            Continue;
-          If Not branch.ConfiguredRemoteName.IsEmpty Then
+
+          If Not branch.Local Or Not branch.ConfiguredRemoteName.IsEmpty Then
             Continue;
 
           Context.HandleLibGit2Output('git_branch_lookup', git_branch_lookup(@ref, Context.Repository, PAnsiChar(UTF8String(name)), GIT_BRANCH_LOCAL));
           Try
-            checkedout := git_branch_is_checked_out(ref);
-            If checkedout < 0 Then
-              Context.HandleLibGit2Output('git_branch_is_checked_out', checkedout)
-            Else If checkedout = 0 Then
-              Context.DoLibGit2Call('git_branch_is_checked_out', geFalse)
-            Else
-              Context.DoLibGit2Call('git_branch_is_checked_out', geTrue);
+            checkedout := Context.HandleLibGit2Bool('git_branch_is_checked_out', git_branch_is_checked_out(ref));
           Finally
             git_reference_free(ref);
 
             Context.DoLibGit2Call('git_reference_free');
           End;
 
-          If checkedout = 0 Then
+          If Not checkedout Then
             branch.Delete;
         End;
       Finally

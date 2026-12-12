@@ -92,7 +92,9 @@ Begin
 
       Context.HandleLibGit2Output('git_repository_state_cleanup', git_repository_state_cleanup(Context.Repository));
     Finally
-      git_object_free(Head);
+      git_object_free(head);
+
+      Context.DoLibGit2Call('git_object_free');
     End;
   Finally
     Context.RefreshWorkTree;
@@ -201,6 +203,8 @@ Begin
 
   Try
     git_checkout_options_init(@checkoutoptions, GIT_CHECKOUT_OPTIONS_VERSION);
+
+    Context.DoLibGit2Call('git_checkout_options_init');
 
     checkoutoptions.checkout_strategy := GIT_CHECKOUT_SAFE;
 
@@ -441,6 +445,7 @@ Begin
   If Not remotename.IsEmpty Then
   Begin
     Context.HandleLibGit2Output('git_reference_name_to_id', git_reference_name_to_id(@remoteoid, Context.Repository, PAnsiChar(UTF8String(remotename))));
+
     Context.HandleLibGit2Output('git_graph_ahead_behind', git_graph_ahead_behind(@ahead, @behind, Context.Repository, @localoid, @remoteoid));
 
     _incomingcommits := behind;
@@ -1095,7 +1100,6 @@ Begin
   Self.Loaded := False;
   names := TList<TPair<String, Boolean>>.Create;
   Try
-
     Context.HandleLibGit2Output('git_branch_iterator_new', git_branch_iterator_new(@iterator, Context.Repository, GIT_BRANCH_ALL));
     Try
       Repeat
@@ -1162,21 +1166,27 @@ End;
 
 Procedure TAEGitBranches.UpdateCurrent;
 Var
-  isBranch: Integer;
+  isbranch: Integer;
   oid: git_oid;
   ref: Pgit_reference;
   name: String;
   branchname: PAnsiChar;
+  logcode: TAEGitErrorCode;
 Begin
   Self.FreeCurrent;
 
   If Context.HandleLibGit2Output('git_repository_head', git_repository_head(@ref, Context.Repository), [geUnbornBranch]) Then
   Try
-    isBranch := git_reference_is_branch(ref);
+    isbranch := git_reference_is_branch(ref);
 
-    Context.DoLibGit2Call('git_reference_is_branch');
+    If isbranch = 0 Then
+      logcode := geFalse
+    Else
+      logcode := geTrue;
 
-    If isBranch <> 0 Then
+    Context.DoLibGit2Call('git_reference_is_branch', logcode);
+
+    If isbranch <> 0 Then
     Begin
       If Context.HandleLibGit2Output('git_branch_name', git_branch_name(@branchname, ref), [geNotFound]) Then
         name := String(UTF8String(branchname))

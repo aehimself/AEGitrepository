@@ -68,6 +68,7 @@ Begin
     Raise EAEGitException.Create('The repository is not yet open!');
 
   ClearWorkTreeEncodingOverrides(LibGit2Repository);
+
   git_repository_free(LibGit2Repository);
 
   DoLibGit2Call('git_repository_free');
@@ -176,6 +177,7 @@ Begin
     ourindex := inConflictedContent.IndexOf(ours, theirindex);
     separatorindex := -1;
     theirindex := -1;
+
     If ourindex >= 0 Then
       separatorindex := inConflictedContent.IndexOf(separator, ourindex);
     If separatorindex >= 0 Then

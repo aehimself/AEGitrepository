@@ -37,8 +37,9 @@ Type
     Procedure SplitBranchName(Var outBranchName: String; Var outRemote: String);
     Function AuthCallback(outGitCredential: PPgit_credential; inURL, inUserName: PAnsiChar; inAllowedTypes: TAEGitAuthTypes): Integer;
     Function CurrentBranchName: String;
-    Function HandleLibGit2Output(Const inMethod: String; Const inCommandResult: Integer; Const inAcceptableErrorCodes: TAEGitErrorCodes = []): Boolean; Overload;
-    Function HandleLibGit2Output(Const inMethod: String; Const inCommandResult: Boolean): Boolean; Overload;
+    Function HandleLibGit2Bool(Const inMethod: String; Const inCommandResult: Integer; Const inAcceptableErrorCodes: TAEGitErrorCodes = []): Boolean; Overload;
+    Function HandleLibGit2Bool(Const inMethod: String; Const inCommandResult: Boolean): Boolean; Overload;
+    Function HandleLibGit2Output(Const inMethod: String; Const inCommandResult: Integer; Const inAcceptableErrorCodes: TAEGitErrorCodes = []): Boolean;
     Function ResolveConflictsManually(Const inFileName, inConflictedContent: String): Boolean; Virtual;
     Function SolveConflicts: Boolean;
     Procedure WriteConflictContent(Const inGitPath, inContent: String);
@@ -58,6 +59,24 @@ Implementation
 
 Uses System.IOUtils, AE.GitRepository.Exception, System.Generics.Collections, AE.GitRepository.Commit,
      AE.GitRepository.Encoding, AE.GitRepository.WorkTreeFile;
+
+Function TAEGitRepositoryBase.HandleLibGit2Bool(Const inMethod: String; Const inCommandResult: Integer; Const inAcceptableErrorCodes: TAEGitErrorCodes = []): Boolean;
+Begin
+  If inCommandResult < 0 Then
+    Result := HandleLibGit2Output(inMethod, inCommandResult, inAcceptableErrorCodes)
+  Else
+    Result := HandleLibGit2Bool(inMethod, inCommandResult > 0);
+End;
+
+Function TAEGitRepositoryBase.HandleLibGit2Bool(Const inMethod: String; Const inCommandResult: Boolean): Boolean;
+Begin
+  Result := inCommandResult;
+
+  If Result Then
+    DoLibGit2Call(inMethod, geTrue)
+  Else
+    DoLibGit2Call(inMethod, geFalse);
+End;
 
 Function TAEGitRepositoryBase.HandleLibGit2Output(Const inMethod: String; Const inCommandResult: Integer; Const inAcceptableErrorCodes: TAEGitErrorCodes = []): Boolean;
 Var
@@ -308,7 +327,6 @@ Var
   Begin
     Result := False;
     outHash := '';
-
     targetRef := inRef;
     resolvedRef := nil;
 
@@ -320,26 +338,33 @@ Var
       // 2. Attempt to resolve it to a direct reference
       If git_reference_resolve(@resolvedRef, inRef) <> 0 Then
       Begin
+        DoLibGit2Call('git_reference_resolve');
+
         // The symbolic reference points to a branch that doesn't exist locally.
         // Gracefully return False instead of letting git_reference_peel crash.
-        Exit(False);
+
+        Result := False;
+
+        Exit;
       End;
+
       DoLibGit2Call('git_reference_resolve');
+
       targetRef := resolvedRef;
     End
     Else
-    Begin
       DoLibGit2Call('git_reference_type');
-    End;
 
     Try
       oid := git_reference_target(targetRef);
+
       DoLibGit2Call('git_reference_target');
 
       If Assigned(oid) Then
       Begin
         outHash := OidToString(oid);
         Result := True;
+
         Exit;
       End;
 
@@ -347,6 +372,7 @@ Var
       If HandleLibGit2Output('git_reference_peel', git_reference_peel(@obj, targetRef, GIT_OBJECT_COMMIT), [gePeel]) Then
       Try
         oid := git_object_id(obj);
+
         DoLibGit2Call('git_object_id');
 
         If Assigned(oid) Then
@@ -356,6 +382,7 @@ Var
         End;
       Finally
         git_object_free(obj);
+
         DoLibGit2Call('git_object_free');
       End;
     Finally
@@ -363,6 +390,7 @@ Var
       If Assigned(resolvedRef) Then
       Begin
         git_reference_free(resolvedRef);
+
         DoLibGit2Call('git_reference_free');
       End;
     End;
@@ -498,6 +526,7 @@ Begin
   If Assigned(_repo) Then
   Begin
     ClearWorkTreeEncodingOverrides(_repo);
+
     git_repository_free(_repo);
 
     DoLibGit2Call('git_repository_free');
@@ -528,20 +557,6 @@ Begin
   Result := _commitdecorationcache;
 End;
 
-Function TAEGitRepositoryBase.HandleLibGit2Output(Const inMethod: String; Const inCommandResult: Boolean): Boolean;
-Var
-  ec: TAEGitErrorCode;
-Begin
-  If inCommandResult Then
-    ec := geTrue
-  Else
-    ec := geFalse;
-
-  DoLibGit2Call(inMethod, ec);
-
-  Result := inCommandResult;
-End;
-
 Procedure TAEGitRepositoryBase.RefreshSubmodules;
 Begin
   // Submodule collection ownership is implemented in descendants.
@@ -558,10 +573,15 @@ Function TAEGitRepositoryBase.GetConflictBlobEncoding(Const inGitPath: String): 
 Var
   wtfile: TAEGitWorkTreeFile;
 Begin
+  Result := nil;
+
   For wtfile In _worktree.Files(inGitPath) Do
     If Assigned(wtfile.ContentEncoding) Then
-      Exit(wtfile.ContentEncoding);
-  Result := nil;
+    Begin
+      Result := wtfile.ContentEncoding;
+
+      Break;
+    End;
 End;
 
 Function TAEGitRepositoryBase.GetConflictWorkTreePath(Const inGitPath: String): String;
@@ -569,6 +589,7 @@ Var
   workdir: PAnsiChar;
 Begin
   workdir := git_repository_workdir(_repo);
+
   DoLibGit2Call('git_repository_workdir');
 
   If Not Assigned(workdir) Then
@@ -590,33 +611,41 @@ Var
 Begin
   gitpath := UTF8String(inGitPath);
   encoding := GetConflictBlobEncoding(inGitPath);
+
   If Not Assigned(encoding) Then
     encoding := TEncoding.UTF8;
+
   bytes := encoding.GetBytes(inContent);
+
   If encoding.GetString(bytes) <> inContent Then
     Raise EEncodingError.Create('Conflict content cannot be represented in the selected encoding');
+
   empty := 0;
   buffer := @empty;
   size := Length(bytes);
+
   If size > 0 Then
     buffer := @bytes[0];
 
   filters := nil;
-  HandleLibGit2Output('git_filter_list_load',
-    git_filter_list_load(@filters, _repo, nil, PAnsiChar(gitpath), GIT_FILTER_TO_WORKTREE, 0));
+
+  HandleLibGit2Output('git_filter_list_load', git_filter_list_load(@filters, _repo, nil, PAnsiChar(gitpath), GIT_FILTER_TO_WORKTREE, 0));
   Try
     If Assigned(filters) Then
     Begin
       FillChar(filtered, SizeOf(filtered), 0);
       Try
-        HandleLibGit2Output('git_filter_list_apply_to_buffer',
-          git_filter_list_apply_to_buffer(@filtered, filters, PAnsiChar(buffer), size));
+        HandleLibGit2Output('git_filter_list_apply_to_buffer', git_filter_list_apply_to_buffer(@filtered, filters, PAnsiChar(buffer), size));
+
         SetLength(output, NativeInt(filtered.size));
+
         If filtered.size > 0 Then
           Move(filtered.ptr^, output[0], NativeInt(filtered.size));
+
         TFile.WriteAllBytes(GetConflictWorkTreePath(inGitPath), output);
       Finally
         git_buf_dispose(@filtered);
+
         DoLibGit2Call('git_buf_dispose');
       End;
     End
@@ -626,6 +655,7 @@ Begin
     If Assigned(filters) Then
     Begin
       git_filter_list_free(filters);
+
       DoLibGit2Call('git_filter_list_free');
     End;
   End;
@@ -636,7 +666,9 @@ Var
   gitpath: UTF8String;
 Begin
   gitpath := UTF8String(inGitPath);
+
   HandleLibGit2Output('git_index_add_bypath', git_index_add_bypath(inIndex, PAnsiChar(gitpath)));
+
   HandleLibGit2Output('git_index_write', git_index_write(inIndex));
 End;
 
@@ -681,21 +713,23 @@ Begin
           touse := ancestor;
 
         gitpath := String(UTF8String(touse^.path));
+
         HandleLibGit2Output('git_merge_file_from_index', git_merge_file_from_index(@mergeresult, _repo, ancestor, ours, theirs, nil));
         Try
           resolved := mergeresult.automergeable <> 0;
-
           encoding := GetConflictBlobEncoding(gitpath);
           content := DecodeGitBytes(mergeresult.ptr, NativeInt(mergeresult.len), encoding);
 
           If resolved Then
           Begin
             WriteConflictContent(gitpath, content);
+
             StageResolvedConflict(index, gitpath);
           End
           Else
           Begin
             resolved := ResolveConflictsManually(gitpath, content);
+
             If resolved Then
               StageResolvedConflict(index, gitpath);
           End;

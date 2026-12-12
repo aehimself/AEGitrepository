@@ -74,6 +74,7 @@ Begin
       If (Length(line) >= 11) And (CompareMem(@line[0], PAnsiChar(AnsiString('diff --git ')), 11)) Then
       Begin
         Inc(patchindex);
+
         inhunk := False;
         encodingsresolved := False;
       End
@@ -81,34 +82,47 @@ Begin
       Begin
         If patchindex < 0 Then
           Raise EEncodingError.Create('Patch hunk has no file header');
+
         If Not encodingsresolved Then
         Begin
           delta := git_diff_get_delta(inDiff, patchindex);
+
           Context.DoLibGit2Call('git_diff_get_delta');
+
           If Not Assigned(delta) Then
             Raise EEncodingError.Create('Missing diff entry');
+
           oldencoding := GetDiffFileEncoding(delta.old_file, inRepository, inEncoding);
+
           If inWorkTreePatch Then
             newencoding := TEncoding.UTF8
           Else
             newencoding := GetDiffFileEncoding(delta.new_file, inRepository, inEncoding);
+
           encodingsresolved := True;
         End;
+
         inhunk := True;
+
         builder.Append(TEncoding.UTF8.GetString(line));
+
         start := finish;
+
         Continue;
       End;
 
       If inhunk And (Length(line) > 0) And (line[0] In [Ord(' '), Ord('+'), Ord('-')]) Then
       Begin
         builder.Append(Char(line[0]));
+
         If Length(line) > 1 Then
         Begin
           If inWorkTreePatch And (line[0] = Ord('+')) Then
           Begin
             builder.Append(DecodeGitBytes(@line[1], Length(line) - 1));
+
             start := finish;
+
             Continue;
           End
           Else If line[0] = Ord('+') Then
@@ -119,6 +133,7 @@ Begin
       End
       Else
         builder.Append(TEncoding.UTF8.GetString(line));
+
       start := finish;
     End;
 
@@ -133,7 +148,6 @@ Var
   blob: Pgit_blob;
   rawcontent: Pointer;
   rawsize: git_object_size_t;
-  a: Integer;
 Begin
   Result := '';
 
@@ -144,11 +158,7 @@ Begin
     Exit;
 
   Try
-    a := git_blob_is_binary(blob);
-
-    Context.DoLibGit2Call('git_blob_is_binary');
-
-    If a <> 0 Then
+    If Context.HandleLibGit2Bool('git_blob_is_binary', git_blob_is_binary(blob)) Then
       Exit;
 
     rawcontent := git_blob_rawcontent(blob);
@@ -207,20 +217,26 @@ Var
   rawsize: git_object_size_t;
 Begin
   Result := inEncoding;
+
   If Not Assigned(Result) Then
     Result := TEncoding.UTF8;
-  If (inFile.mode = GIT_FILEMODE_COMMIT) Or (git_oid_is_zero(@inFile.id) <> 0) Then
+  If (inFile.mode = GIT_FILEMODE_COMMIT) And Context.HandleLibGit2Bool('git_oid_is_zero', git_oid_is_zero(@inFile.id)) Then
     Exit;
 
   Context.HandleLibGit2Output('git_blob_lookup', git_blob_lookup(@blob, inRepository, @inFile.id));
   Try
     rawcontent := git_blob_rawcontent(blob);
+
     Context.DoLibGit2Call('git_blob_rawcontent');
+
     rawsize := git_blob_rawsize(blob);
+
     Context.DoLibGit2Call('git_blob_rawsize');
+
     Result := GetGitBytesEncoding(rawcontent, NativeInt(rawsize), inEncoding);
   Finally
     git_blob_free(blob);
+
     Context.DoLibGit2Call('git_blob_free');
   End;
 End;
@@ -230,6 +246,7 @@ Var
   buf: git_buf;
 Begin
   FillChar(buf, SizeOf(buf), 0);
+
   Context.HandleLibGit2Output('git_diff_to_buf', git_diff_to_buf(@buf, inDiff, GIT_DIFF_FORMAT_PATCH));
   Try
     Result := DecodePatch(buf, inDiff, inRepository, inEncoding, inWorkTreePatch);
@@ -284,6 +301,7 @@ Begin
     If parentcount > 0 Then
     Begin
       Context.HandleLibGit2Output('git_commit_parent', git_commit_parent(@parent, inCommit, 0));
+
       Context.HandleLibGit2Output('git_commit_tree', git_commit_tree(@parenttree, parent));
     End;
 
