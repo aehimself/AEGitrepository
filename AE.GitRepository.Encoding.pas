@@ -583,10 +583,15 @@ Begin
   End
   Else
   Begin
-    // TO_WORKTREE: the object database always stores UTF-8, regardless of any
-    // per-file override. Decode the ODB bytes as UTF-8, then encode into the
-    // requested work tree encoding.
-    text := DecodeGitBytes(@inBytes[0], Length(inBytes));
+    // An explicit override describes the encoding of the stored blob itself
+    // (legacy repositories whose ODB is not UTF-8). Decode and re-encode with
+    // that encoding so the work tree receives the same legacy bytes back.
+    // Files driven by a working-tree-encoding attribute keep a UTF-8 ODB and
+    // take the other branch below.
+    If inPayload.overrideencoding Then
+      text := DecodeGitBytes(@inBytes[0], Length(inBytes), encoding)
+    Else
+      text := DecodeGitBytes(@inBytes[0], Length(inBytes));
 
     bytes := encoding.GetBytes(text);
 
