@@ -583,10 +583,10 @@ Begin
   End
   Else
   Begin
-    If inPayload.overrideencoding Then
-      text := DecodeGitBytes(@inBytes[0], Length(inBytes), encoding)
-    Else
-      text := DecodeGitBytes(@inBytes[0], Length(inBytes));
+    // TO_WORKTREE: the object database always stores UTF-8, regardless of any
+    // per-file override. Decode the ODB bytes as UTF-8, then encode into the
+    // requested work tree encoding.
+    text := DecodeGitBytes(@inBytes[0], Length(inBytes));
 
     bytes := encoding.GetBytes(text);
 
@@ -814,7 +814,11 @@ Begin
       Raise Exception.Create('Unable to unregister the working-tree-encoding filter');
   End;
 
-  FilterRegistered := commandresult >= 0;
+  // The filter is unregistered at this point, whether or not libgit2 reported
+  // success (a failure here normally means it was already gone). Keeping the
+  // flag at True made the next repository believe the filter was still
+  // installed, so it skipped registration and later failed to unregister.
+  FilterRegistered := False;
 End;
 
 Procedure RegisterWorkTreeEncodingContext(Const inRepository: Pgit_repository; Const inContext: TAEGitRepositoryContext);

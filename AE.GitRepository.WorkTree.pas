@@ -291,8 +291,14 @@ Begin
   Context.HandleLibGit2Output('git_checkout_options_init', git_checkout_options_init(@options, GIT_CHECKOUT_OPTIONS_VERSION));
 
   options.checkout_strategy := GIT_CHECKOUT_FORCE Or GIT_CHECKOUT_REMOVE_UNTRACKED Or GIT_CHECKOUT_DISABLE_PATHSPEC_MATCH;
-  options.paths.count := Length(inFileNames);
-  options.paths.strings := @filenames[0];
+  options.paths.count := 0;
+  options.paths.strings := nil;
+
+  If Length(inFileNames) > 0 Then
+  Begin
+    options.paths.count := Length(inFileNames);
+    options.paths.strings := @filenames[0];
+  End;
 
   Context.HandleLibGit2Output('git_checkout_tree', git_checkout_tree(Context.Repository, nil, @options));
 
@@ -376,8 +382,14 @@ Begin
 
   Context.HandleLibGit2Output('git_revparse_single', git_revparse_single(@target, Context.Repository, 'HEAD'));
   Try
-    pathspec.count := Length(inFileNames);;
-    pathspec.strings := @filenames[0];
+    pathspec.count := 0;
+    pathspec.strings := nil;
+
+    If Length(inFileNames) > 0 Then
+    Begin
+      pathspec.count := Length(inFileNames);
+      pathspec.strings := @filenames[0];
+    End;
 
     Context.HandleLibGit2Output('git_reset_default', git_reset_default(Context.Repository, target, @pathspec));
 

@@ -130,8 +130,12 @@ Var
   branchname: String;
 Begin
   branchname := _name;
+  remote := '';
 
-  Context.SplitBranchName(branchname, remote);
+  // A local branch name may legitimately contain slashes ("feature/x"); only
+  // remote-tracking names are split into <remote>/<branch>.
+  If Not _local Then
+    Context.SplitBranchName(branchname, remote);
 
   Context.HandleLibGit2Output('git_checkout_options_init', git_checkout_options_init(@options, GIT_CHECKOUT_OPTIONS_VERSION));
 
@@ -428,16 +432,30 @@ Var
   refiterator: Pgit_reference_iterator;
   a, previncoming, prevoutgoing: Integer;
 Begin
+  previncoming := _incomingcommits;
+  prevoutgoing := _outgoingcommits;
+
   If inRemote.IsEmpty Then
   Begin
     inRemote := Context.GetDefaultRemoteName;
 
     If inRemote.IsEmpty Then
-      Raise EAEGitException.Create('Cannot fetch: no remote is configured.');
-  End;
+    Begin
+      // A local-only repository has no remote to compare against. This is a
+      // normal state; do not turn commit counting into an error.
+      _incomingcommits := -1;
+      _outgoingcommits := 0;
 
-  previncoming := _incomingcommits;
-  prevoutgoing := _outgoingcommits;
+      If (_incomingcommits <> previncoming) Or (_outgoingcommits <> prevoutgoing) Then
+      Begin
+        Context.ClearCommitDecorationCache;
+
+        _commits.Refresh(False);
+      End;
+
+      Exit;
+    End;
+  End;
 
   Context.HandleLibGit2Output('git_reference_name_to_id', git_reference_name_to_id(@localoid, Context.Repository, PAnsiChar(UTF8String('refs/heads/' + _name))));
 
@@ -498,7 +516,9 @@ Begin
     End;
   End;
 
-  If (_incomingcommits > previncoming) Or (_outgoingcommits > prevoutgoing) Then
+  // The commit list must also be refreshed when history shrinks (soft reset,
+  // rebase, amend), not only when new commits appear.
+  If (_incomingcommits <> previncoming) Or (_outgoingcommits <> prevoutgoing) Then
   Begin
     Context.ClearCommitDecorationCache;
 
@@ -513,7 +533,7 @@ Var
   specs, fetchspecs: git_strarray;
   refs: TArray<PAnsiChar>;
   p: PPAnsiChar;
-  a: Integer;
+  a, specscount: Integer;
   hastagrefs: Boolean;
   utf8refs: TArray<UTF8String>;
 Begin
@@ -538,12 +558,13 @@ Begin
     Context.HandleLibGit2Output('git_remote_get_fetch_refspecs', git_remote_get_fetch_refspecs(@specs, remote));
     Try
       hastagrefs := False;
+      specscount := Integer(specs.Count);
 
-      If inDownloadTags Then
+      If inDownloadTags And (specscount > 0) Then
       Begin
         p := specs.strings;
 
-        For a := 0 To specs.Count - 1 Do
+        For a := 0 To specscount - 1 Do
         Begin
           hastagrefs := String(UTF8String(p^)).Contains('refs/tags/');
 
@@ -554,12 +575,12 @@ Begin
         End;
       End;
 
-      SetLength(utf8refs, Integer(specs.Count) + Ord(inDownloadTags And Not hastagrefs));
+      SetLength(utf8refs, specscount + Ord(inDownloadTags And Not hastagrefs));
       SetLength(refs, Length(utf8refs));
 
       p := specs.strings;
 
-      For a := 0 To specs.Count - 1 Do
+      For a := 0 To specscount - 1 Do
       Begin
         utf8refs[a] := UTF8String(p^);
         refs[a] := PAnsiChar(utf8refs[a]);
@@ -682,10 +703,10 @@ Begin
   Try
     remote := '';
 
-    Context.SplitBranchName(inOnBranch, remote);
-
     If inOnBranch.IsEmpty Then
     Begin
+      remote := Context.GetDefaultRemoteName;
+
       If remote.IsEmpty Then
         Raise EAEGitException.Create('Cannot rebase: no remote is configured.');
 
@@ -928,6 +949,11 @@ Var
   rebase: Pgit_rebase;
   signature: Pgit_signature;
   rebaseop: Pgit_rebase_operation;
+  index: Pgit_index;
+  headobject: Pgit_object;
+  treeoid: git_oid;
+  headtreeoid: Pgit_oid;
+  hasconflicts: Boolean;
   oid: git_oid;
 Begin
   If Not Self.RebaseInProgress Then
@@ -940,6 +966,56 @@ Begin
     Try
       Context.HandleLibGit2Output('git_signature_now', git_signature_now(@signature, PAnsiChar(UTF8String(Context.GetSettings.FullName)), PAnsiChar(UTF8String(Context.GetSettings.EMailAddress))));
       Try
+        // A failed Rebase call leaves the current operation applied but not
+        // committed. Commit it (after resolving conflicts) before asking
+        // libgit2 for the next operation.
+        Context.HandleLibGit2Output('git_repository_index', git_repository_index(@index, Context.Repository));
+        Try
+          hasconflicts := git_index_has_conflicts(index) <> 0;
+
+          If hasconflicts Then
+            Context.DoLibGit2Call('git_index_has_conflicts', geTrue)
+          Else
+            Context.DoLibGit2Call('git_index_has_conflicts', geFalse);
+
+          If hasconflicts Then
+          Begin
+            If Not Context.SolveConflicts Then
+              Raise EAEGitException.Create('Commit has conflicts, rebase aborted!');
+
+            Context.HandleLibGit2Output('git_rebase_commit', git_rebase_commit(@oid, rebase, nil, signature, nil, nil));
+          End
+          Else
+          Begin
+            // Conflicts may already have been resolved and staged manually.
+            Context.HandleLibGit2Output('git_revparse_single', git_revparse_single(@headobject, Context.Repository, 'HEAD^{tree}'));
+            Try
+              headtreeoid := git_object_id(headobject);
+
+              Context.DoLibGit2Call('git_object_id');
+
+              Context.HandleLibGit2Output('git_index_write_tree', git_index_write_tree(@treeoid, index));
+
+              If git_oid_cmp(@treeoid, headtreeoid) <> 0 Then
+              Begin
+                Context.DoLibGit2Call('git_oid_cmp', geFalse);
+
+                Context.HandleLibGit2Output('git_rebase_commit', git_rebase_commit(@oid, rebase, nil, signature, nil, nil), [geAlreadyApplied]);
+              End
+              Else
+                Context.DoLibGit2Call('git_oid_cmp', geTrue);
+            Finally
+              git_object_free(headobject);
+
+              Context.DoLibGit2Call('git_object_free');
+            End;
+          End;
+        Finally
+          git_index_free(index);
+
+          Context.DoLibGit2Call('git_index_free');
+        End;
+
         Repeat
           If Not Context.HandleLibGit2Output('git_rebase_next', git_rebase_next(@rebaseop, rebase), [geIterationOver]) Then
             Break;
@@ -1056,7 +1132,12 @@ Begin
   End;
 
   If Self.Loaded Then
+  Begin
     _branches.Add(inBranchName, TAEGitBranch.Create(Context, inBranchName, True));
+
+    If Not _order.Contains(inBranchName) Then
+      _order.Add(inBranchName);
+  End;
 End;
 
 Function TAEGitBranches.GetCurrent: TAEGitHeadTarget;

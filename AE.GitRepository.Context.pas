@@ -55,7 +55,7 @@ Type
 Implementation
 
 Uses System.SysUtils, System.Generics.Collections, AE.GitRepository.Base, AE.GitRepository.Exception, AE.GitRepository.HeadTarget,
-     AE.GitRepository.Branch;
+     AE.GitRepository.Branch, AE.GitRepository.Remote;
 
 Type
   TAEGitRepositoryBaseAccess = Class(TAEGitRepositoryBase)
@@ -72,8 +72,15 @@ Begin
 End;
 
 Function TAEGitRepositoryContextHelper.GetDefaultRemoteName: String;
+Var
+  remote: TAEGitRemote;
 Begin
-  Result := (Self As TAEGitRepositoryBase).Remotes.Default.Name;
+  Result := '';
+
+  remote := (Self As TAEGitRepositoryBase).Remotes.Default;
+
+  If Assigned(remote) Then
+    Result := remote.Name;
 End;
 
 Function TAEGitRepositoryContextHelper.OidToString(Const inOid: Pgit_oid): String;

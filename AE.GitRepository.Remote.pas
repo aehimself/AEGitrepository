@@ -287,38 +287,42 @@ Begin
 
       _default := nil;
       keystoremove.AddRange(_remotes.Keys.ToArray);
-      p := remotes.strings;
 
-      For a := 0 To remotes.Count - 1 Do
+      If remotes.Count > 0 Then
       Begin
-        remotename := String(UTF8String(p^));
+        p := remotes.strings;
 
-        Context.HandleLibGit2Output('git_remote_lookup', git_remote_lookup(@remote, Context.Repository, p^));
-        Try
-          remoteurl := String(UTF8String(git_remote_url(remote)));
-
-          Context.DoLibGit2Call('git_remote_url');
-        Finally
-          git_remote_free(remote);
-
-          Context.DoLibGit2Call('git_remote_free');
-        End;
-
-        If Not _remotes.TryGetValue(remotename, aeremote) Or (aeremote.URL <> remoteurl) Then
+        For a := 0 To remotes.Count - 1 Do
         Begin
-          If Assigned(aeremote) Then
-            _remotes.Remove(remotename);
+          remotename := String(UTF8String(p^));
 
-          aeremote := TAEGitRemote.Create(Context, remotename, remoteurl);
-          _remotes.Add(remotename, aeremote);
+          Context.HandleLibGit2Output('git_remote_lookup', git_remote_lookup(@remote, Context.Repository, p^));
+          Try
+            remoteurl := String(UTF8String(git_remote_url(remote)));
+
+            Context.DoLibGit2Call('git_remote_url');
+          Finally
+            git_remote_free(remote);
+
+            Context.DoLibGit2Call('git_remote_free');
+          End;
+
+          If Not _remotes.TryGetValue(remotename, aeremote) Or (aeremote.URL <> remoteurl) Then
+          Begin
+            If Assigned(aeremote) Then
+              _remotes.Remove(remotename);
+
+            aeremote := TAEGitRemote.Create(Context, remotename, remoteurl);
+            _remotes.Add(remotename, aeremote);
+          End;
+
+          keystoremove.Remove(remotename);
+
+          If Not Assigned(_default) Then
+            _default := aeremote;
+
+          Inc(p);
         End;
-
-        keystoremove.Remove(remotename);
-
-        If Not Assigned(_default) Then
-          _default := aeremote;
-
-        Inc(p);
       End;
 
       For remotename In keystoremove Do

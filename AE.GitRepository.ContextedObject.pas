@@ -220,7 +220,13 @@ Begin
 
   If Not Assigned(Result) Then
     Result := TEncoding.UTF8;
-  If (inFile.mode = GIT_FILEMODE_COMMIT) And Context.HandleLibGit2Bool('git_oid_is_zero', git_oid_is_zero(@inFile.id)) Then
+
+  // Added/deleted files and submodule gitlinks have a null object id; there is
+  // no blob to inspect for them.
+  If Context.HandleLibGit2Bool('git_oid_is_zero', git_oid_is_zero(@inFile.id)) Then
+    Exit;
+
+  If inFile.mode = GIT_FILEMODE_COMMIT Then
     Exit;
 
   Context.HandleLibGit2Output('git_blob_lookup', git_blob_lookup(@blob, inRepository, @inFile.id));
@@ -416,8 +422,14 @@ Begin
     filenames[a] := PAnsiChar(utffilenames[a]);
   End;
 
-  options.pathspec.count := Length(filenames);
-  options.pathspec.strings := @filenames[0];
+  options.pathspec.count := 0;
+  options.pathspec.strings := nil;
+
+  If Length(filenames) > 0 Then
+  Begin
+    options.pathspec.count := Length(filenames);
+    options.pathspec.strings := @filenames[0];
+  End;
 
   Context.HandleLibGit2Output('git_diff_tree_to_tree', git_diff_tree_to_tree(@diff, Context.Repository, inFromTree, inToTree, @options));
   Try

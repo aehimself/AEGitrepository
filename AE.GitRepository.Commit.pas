@@ -79,8 +79,8 @@ Type
     _commits: TObjectDictionary<String, TAEGitCommit>;
     _lastheadhash: String;
     _order: TList<String>;
-    Function RefreshFastForward(Const inRef: String): Boolean;
-    Procedure RefreshFullReconcile(Const inRef: String);
+    Function RefreshFastForward(Const inOwnRef, inCompareRef: String): Boolean;
+    Procedure RefreshFullReconcile(Const inOwnRef, inCompareRef: String);
     Function GetCommitHashes: TArray<String>;
     Function GetCommit(Const inCommitHash: String): TAEGitCommit;
   strict protected
@@ -158,9 +158,17 @@ Var
   headref: Pgit_reference;
   parentoid: Pgit_oid;
   author, committer: Pgit_signature;
+  message: String;
 Begin
   If Not _detailsloaded Then
     Self.LoadDetails;
+
+  // Message is intentionally blank when the commit has no body; cherry-pick
+  // still has to use the summary in that case.
+  message := _message;
+
+  If message.IsEmpty Then
+    message := _summary;
 
   Context.AssertCleanWorkTree;
 
@@ -200,7 +208,7 @@ Begin
                   author,
                   committer,
                   nil,
-                  PAnsiChar(UTF8String(_message)),
+                  PAnsiChar(UTF8String(message)),
                   tree,
                   1,
                   @parentcommit));
@@ -812,7 +820,7 @@ Begin
   Result := _order.ToArray;
 End;
 
-Function TAEGitCommits.RefreshFastForward(Const inRef: String): Boolean;
+Function TAEGitCommits.RefreshFastForward(Const inOwnRef, inCompareRef: String): Boolean;
 Var
   walk: Pgit_revwalk;
   oid: git_oid;
@@ -831,9 +839,10 @@ Begin
     Try
       Context.HandleLibGit2Output('git_revwalk_sorting', git_revwalk_sorting(walk, GIT_SORT_TOPOLOGICAL Or GIT_SORT_TIME));
 
-      Context.HandleLibGit2Output('git_revwalk_push_head', git_revwalk_push_head(walk));
+      Context.HandleLibGit2Output('git_revwalk_push_ref', git_revwalk_push_ref(walk, PAnsiChar(UTF8String(inOwnRef))));
 
-      Context.HandleLibGit2Output('git_revwalk_push_ref', git_revwalk_push_ref(walk, PAnsiChar(UTF8String(inRef))));
+      If Not inCompareRef.IsEmpty Then
+        Context.HandleLibGit2Output('git_revwalk_push_ref', git_revwalk_push_ref(walk, PAnsiChar(UTF8String(inCompareRef))));
 
       While Context.HandleLibGit2Output('git_revwalk_next', git_revwalk_next(@oid, walk), [geIterationOver]) Do
       Begin
@@ -877,7 +886,7 @@ Begin
   End;
 End;
 
-Procedure TAEGitCommits.RefreshFullReconcile(Const inRef: String);
+Procedure TAEGitCommits.RefreshFullReconcile(Const inOwnRef, inCompareRef: String);
 Var
   walk: Pgit_revwalk;
   oid: git_oid;
@@ -894,9 +903,10 @@ Begin
     Try
       Context.HandleLibGit2Output('git_revwalk_sorting', git_revwalk_sorting(walk, GIT_SORT_TOPOLOGICAL Or GIT_SORT_TIME));
 
-      Context.HandleLibGit2Output('git_revwalk_push_head', git_revwalk_push_head(walk));
+      Context.HandleLibGit2Output('git_revwalk_push_ref', git_revwalk_push_ref(walk, PAnsiChar(UTF8String(inOwnRef))));
 
-      Context.HandleLibGit2Output('git_revwalk_push_ref', git_revwalk_push_ref(walk, PAnsiChar(UTF8String(inRef))));
+      If Not inCompareRef.IsEmpty Then
+        Context.HandleLibGit2Output('git_revwalk_push_ref', git_revwalk_push_ref(walk, PAnsiChar(UTF8String(inCompareRef))));
 
       While Context.HandleLibGit2Output('git_revwalk_next', git_revwalk_next(@oid, walk), [geIterationOver]) Do
       Begin
@@ -929,36 +939,65 @@ End;
 
 Procedure TAEGitCommits.InternalRefresh;
 Var
-  refname, newheadhash, localrefname, localheadhash: String;
+  ownref, compareref, newheadhash, localheadhash, defaultremote: String;
   newheadoid, localheadoid, oldheadoid: git_oid;
-  isfastforward,remotechanged, localchanged: Boolean;
+  isfastforward, remotechanged, localchanged, resolved: Boolean;
 Begin
   Self.Loaded := False;
 
-  If _branchname.Contains('/') Then
+  defaultremote := Context.GetDefaultRemoteName;
+
+  // Resolve the ref this commit list belongs to. Local branches win over
+  // remote-tracking branches that share the same shorthand.
+  ownref := 'refs/heads/' + _branchname;
+  resolved := Context.HandleLibGit2Output('git_reference_name_to_id',
+    git_reference_name_to_id(@localheadoid, Context.Repository, PAnsiChar(UTF8String(ownref))), [geNotFound]);
+
+  If Not resolved Then
   Begin
+    ownref := 'refs/remotes/' + _branchname;
+    resolved := Context.HandleLibGit2Output('git_reference_name_to_id',
+      git_reference_name_to_id(@localheadoid, Context.Repository, PAnsiChar(UTF8String(ownref))), [geNotFound]);
+  End;
+
+  If Not resolved Then
+  Begin
+    ownref := 'refs/remotes/' + defaultremote + '/' + _branchname;
+    resolved := Context.HandleLibGit2Output('git_reference_name_to_id',
+      git_reference_name_to_id(@localheadoid, Context.Repository, PAnsiChar(UTF8String(ownref))), [geNotFound]);
+  End;
+
+  If Not resolved Then
+  Begin
+    // Unborn branch or a name that is not a ref: there is nothing to walk.
     Self.Clear;
     Self.Loaded := True;
 
     Exit;
   End;
 
-  localrefname := 'refs/heads/' + _branchname;
-
-  Context.HandleLibGit2Output('git_reference_name_to_id', git_reference_name_to_id(@localheadoid, Context.Repository, PAnsiChar(UTF8String(localrefname))));
-
   localheadhash := Context.OidToString(@localheadoid);
 
-  refname := 'refs/remotes/' + Context.GetDefaultRemoteName + '/' + _branchname;
+  compareref := '';
 
-  If Context.HandleLibGit2Output('git_reference_name_to_id', git_reference_name_to_id(@newheadoid, Context.Repository, PAnsiChar(UTF8String(refname))), [geNotFound]) Then
-    newheadhash := Context.OidToString(@newheadoid)
-  Else
+  // Local branches are compared with their remote-tracking counterpart so the
+  // list can also show incoming commits.
+  If ownref.StartsWith('refs/heads/') And Not defaultremote.IsEmpty Then
   Begin
-    refname := localrefname;
+    compareref := 'refs/remotes/' + defaultremote + '/' + _branchname;
+
+    If Not Context.HandleLibGit2Output('git_reference_name_to_id',
+      git_reference_name_to_id(@newheadoid, Context.Repository, PAnsiChar(UTF8String(compareref))), [geNotFound]) Then
+      compareref := '';
+  End;
+
+  If compareref.IsEmpty Then
+  Begin
     newheadoid := localheadoid;
     newheadhash := localheadhash;
-  End;
+  End
+  Else
+    newheadhash := Context.OidToString(@newheadoid);
 
   remotechanged := _lastheadhash.IsEmpty or (newheadhash <> _lastheadhash);
   localchanged := _lastheadhash.IsEmpty or (localheadhash <> _lastheadhash);
@@ -979,8 +1018,8 @@ Begin
     Context.DoLibGit2Call('git_graph_descendant_of');
   End;
 
-  If Not isfastforward Or Not Self.RefreshFastForward(refname) Then
-    Self.RefreshFullReconcile(refname);
+  If Not isfastforward Or Not Self.RefreshFastForward(ownref, compareref) Then
+    Self.RefreshFullReconcile(ownref, compareref);
 
   Context.ClearCommitDecorationCache;
 

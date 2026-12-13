@@ -146,11 +146,48 @@ End;
 Function TAEGitStash.GetPatch(Const inFileNames: TArray<String> = []): TAEMultipleGitDiff;
 Var
   commit: Pgit_commit;
+  untrackedparent: Pgit_commit;
+  untrackedtree: Pgit_tree;
+  parentcount: Cardinal;
+  untrackedpatch: String;
   cfile: TAEGitStashFile;
 Begin
   commit := Context.GetStashCommit(_hash);
   Try
     _patch.AsString := Self.GetPatchFromCommit(commit, inFileNames, Context.Repository);
+
+    // Untracked files live in the third parent of the stash commit and are not
+    // part of the stash commit tree, so the parent-to-commit diff misses them.
+    parentcount := git_commit_parentcount(commit);
+
+    Context.DoLibGit2Call('git_commit_parentcount');
+
+    If parentcount >= 3 Then
+    Begin
+      Context.HandleLibGit2Output('git_commit_parent', git_commit_parent(@untrackedparent, commit, 2));
+      Try
+        Context.HandleLibGit2Output('git_commit_tree', git_commit_tree(@untrackedtree, untrackedparent));
+        Try
+          untrackedpatch := Self.GetPatchBetweenTrees(nil, untrackedtree, inFileNames, nil);
+
+          If Not untrackedpatch.IsEmpty Then
+          Begin
+            If Not _patch.AsString.IsEmpty And Not _patch.AsString.EndsWith(#10) Then
+              _patch.AsString := _patch.AsString + #10;
+
+            _patch.AsString := _patch.AsString + untrackedpatch;
+          End;
+        Finally
+          git_tree_free(untrackedtree);
+
+          Context.DoLibGit2Call('git_tree_free');
+        End;
+      Finally
+        git_commit_free(untrackedparent);
+
+        Context.DoLibGit2Call('git_commit_free');
+      End;
+    End;
   Finally
     git_commit_free(commit);
 
