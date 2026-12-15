@@ -18,8 +18,8 @@ Type
     Function CacheDiffs: Boolean; Override;
     Function GetDiffString(Const inEncoding: TEncoding): String; Override;
     Function InternalGetOriginalContent(Const inEncoding: TEncoding): String; Override;
-    Function OverridesWorkTreeEncoding: Boolean; Override;
   public
+    Function GetEffectiveWorkTreeEncoding(Var outOwned: Boolean): TEncoding;
     Procedure Revert;
     Procedure Stage;
     Procedure Unstage;
@@ -27,16 +27,42 @@ Type
 
 Implementation
 
-Uses libgit2;
+Uses libgit2, AE.GitRepository.Encoding;
 
 Function TAEGitWorkTreeFile.GetDiffString(Const inEncoding: TEncoding): String;
 Begin
   Result := Self.GetPatchFromWorkTree([Self.GitPath], Self.Status In AEGITSTAGEDFILESTATUSES, inEncoding);
 End;
 
-Function TAEGitWorkTreeFile.OverridesWorkTreeEncoding: Boolean;
+Function TAEGitWorkTreeFile.GetEffectiveWorkTreeEncoding(Var outOwned: Boolean): TEncoding;
+Var
+  value: PAnsiChar;
+  explicitencoding: TEncoding;
 Begin
-  Result := True;
+  outOwned := False;
+
+  explicitencoding := Context.GetWorkTreeEncoding(Self.GitPath);
+
+  If Assigned(explicitencoding) Then
+    Exit(explicitencoding);
+
+  Context.HandleLibGit2Output('git_attr_cache_flush', git_attr_cache_flush(Context.Repository));
+  
+  Context.HandleLibGit2Output('git_attr_get', git_attr_get(@value, Context.Repository, GIT_ATTR_CHECK_FILE_THEN_INDEX, PAnsiChar(UTF8String(Self.GitPath)), 'working-tree-encoding'));
+
+  If Context.HandleLibGit2Bool('git_attr_has_value', git_attr_has_value(value)) Then
+  Begin
+    Result := GetWorkTreeEncoding(String(UTF8String(value)));
+
+    outOwned := True;
+  End
+  Else
+  Begin
+    Result := Context.GetBlobEncoding(Self.GitPath);
+
+    If Not Assigned(Result) Then
+      Result := TEncoding.UTF8;
+  End;
 End;
 
 Function TAEGitWorkTreeFile.InternalGetOriginalContent(Const inEncoding: TEncoding): String;
@@ -44,6 +70,7 @@ Var
   index: Pgit_index;
   entry: Pgit_index_entry;
   headtree: Pgit_object;
+  stage: Integer;
 Begin
   Result := '';
 
@@ -64,7 +91,12 @@ Begin
 
   Context.HandleLibGit2Output('git_repository_index', git_repository_index(@index, Context.Repository));
   Try
-    entry := git_index_get_bypath(index, PAnsiChar(UTF8String(Self.GitPath)), 0);
+    stage := 0;
+
+    If Self.Status = gfsConflicted Then
+      stage := 2;
+
+    entry := git_index_get_bypath(index, PAnsiChar(UTF8String(Self.GitPath)), stage);
 
     Context.DoLibGit2Call('git_index_get_bypath');
 

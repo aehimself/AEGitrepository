@@ -74,7 +74,7 @@ Begin
   If Not Assigned(LibGit2Repository) Then
     Raise EAEGitException.Create('The repository is not yet open!');
 
-  ClearWorkTreeEncodingOverrides(LibGit2Repository);
+  ClearRepoEncodingOverrides(LibGit2Repository);
 
   git_repository_free(LibGit2Repository);
 

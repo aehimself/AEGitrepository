@@ -15,9 +15,14 @@ Procedure RegisterWorkTreeEncodingFilter(Const inContext: TAEGitRepositoryContex
 Procedure UnregisterWorkTreeEncodingFilter(Const inContext: TAEGitRepositoryContext);
 Procedure RegisterWorkTreeEncodingContext(Const inRepository: Pgit_repository; Const inContext: TAEGitRepositoryContext);
 Procedure UnregisterWorkTreeEncodingContext(Const inRepository: Pgit_repository);
-Procedure SetWorkTreeEncodingOverride(Const inOwner: TObject; Const inRepository: Pgit_repository;
-  Const inPath: String; Const inEncoding: TEncoding);
-Procedure ClearWorkTreeEncodingOverrides(Const inRepository: Pgit_repository);
+Procedure SetRepoEncodingOverride(Const inRepository: Pgit_repository; Const inPath: String; Const inBlobEncoding, inWorkTreeEncoding: TEncoding);
+Procedure SetRepoBlobEncoding(Const inRepository: Pgit_repository; Const inPath: String; Const inEncoding: TEncoding);
+Procedure SetRepoWorkTreeEncoding(Const inRepository: Pgit_repository; Const inPath: String; Const inEncoding: TEncoding);
+Procedure ClearRepoEncodingOverrides(Const inRepository: Pgit_repository; Const inPath: String = '');
+Function GetRepoBlobEncoding(Const inRepository: Pgit_repository; Const inPath: String): TEncoding;
+Function GetRepoWorkTreeEncoding(Const inRepository: Pgit_repository; Const inPath: String): TEncoding;
+Procedure BumpEncodingGeneration;
+Function GetEncodingGeneration: Cardinal;
 Function GetWorkTreeEncoding(Const inName: String): TEncoding;
 Function GetGitBytesEncoding(Const inData: Pointer; Const inSize: NativeInt; Const inEncoding: TEncoding = nil): TEncoding;
 Function DecodeGitBytes(Const inData: Pointer; Const inSize: NativeInt; Const inEncoding: TEncoding = nil): String;
@@ -55,21 +60,24 @@ Type
 
   PFilterPayload = ^TFilterPayload;
   TFilterPayload = Record
-    encoding: TEncoding;
+    blobencoding: TEncoding;
+    worktreeencoding: TEncoding;
     repository: Pgit_repository;
     context: TAEGitRepositoryContext;
     path: String;
     mode: Integer;
     utf16bom: Boolean;
-    overrideencoding: Boolean;
+    bloboverride: Boolean;
+    worktreeoverride: Boolean;
   End;
 
   TEncodingOverride = Class
-    owner: TObject;
     repository: Pgit_repository;
     workdir: String;
     path: String;
-    codepage: Cardinal;
+    blobencoding: TEncoding;
+    worktreeencoding: TEncoding;
+    Destructor Destroy; Override;
   End;
 
   // libgit2 only hands the repository pointer to the filter callbacks, so the
@@ -93,6 +101,7 @@ Const
 Var
   EncodingFilter: TEncodingFilter;
   EncodingFilterContext: TAEGitRepositoryContext;
+  EncodingGeneration: Cardinal;
   FilterRegistered: Boolean;
   Overrides: TObjectList<TEncodingOverride>;
   Contexts: TObjectList<TEncodingContext>;
@@ -176,28 +185,6 @@ Begin
   End;
 End;
 
-Function IsLegacyUTF8BOM(Const inBytes: TBytes; Const inEncoding: TEncoding): Boolean;
-Var
-  text: String;
-  encoded: TBytes;
-Begin
-  Result := False;
-
-  If (Length(inBytes) < 3) Or (inBytes[0] <> $EF) Or (inBytes[1] <> $BB) Or (inBytes[2] <> $BF) Then
-    Exit;
-
-  If Not TryDecodeBytes(inBytes, TEncoding.UTF8, text) Then
-    Exit;
-  Try
-    encoded := inEncoding.GetBytes(text);
-
-    Result := inEncoding.GetString(encoded) <> text;
-  Except
-    On E: EEncodingError Do
-      Result := True;
-  End;
-End;
-
 Function ResolveGitEncoding(Const inBytes: TBytes; Const inEncoding: TEncoding; Out outText: String): TEncoding;
 Begin
   Result := inEncoding;
@@ -259,18 +246,190 @@ Begin
   Result := -1;
 End;
 
-Procedure ClearWorkTreeEncodingOverrides(Const inRepository: Pgit_repository);
+Destructor TEncodingOverride.Destroy;
+Begin
+  FreeAndNil(blobencoding);
+  FreeAndNil(worktreeencoding);
+
+  inherited;
+End;
+
+Function FindEncodingOverride(Const inRepository: Pgit_repository; Const inPath: String): Integer;
 Var
   i: Integer;
+Begin
+  Result := -1;
+
+  If Not Assigned(inRepository) Then
+    Exit;
+
+  For i := 0 To Overrides.Count - 1 Do
+    If (Overrides[i].repository = inRepository) And (Overrides[i].path = inPath) Then
+      Exit(i);
+End;
+
+Procedure BumpEncodingGeneration;
+Begin
+  OverrideLock.Acquire;
+  Try
+    Inc(EncodingGeneration);
+  Finally
+    OverrideLock.Release;
+  End;
+End;
+
+Function GetEncodingGeneration: Cardinal;
+Begin
+  OverrideLock.Acquire;
+  Try
+    Result := EncodingGeneration;
+  Finally
+    OverrideLock.Release;
+  End;
+End;
+
+Procedure UpdateEncodingOverride(Const inRepository: Pgit_repository; Const inPath: String; Const inBlobEncoding: TEncoding; Const inSetBlob: Boolean; Const inWorkTreeEncoding: TEncoding; Const inSetWorkTree: Boolean);
+Var
+  item: TEncodingOverride;
+  context: TAEGitRepositoryContext;
+  workdir: PAnsiChar;
+  i: Integer;
+Begin
+  If Not Assigned(inRepository) Then
+    Exit;
+
+  context := FindWorkTreeEncodingContext(inRepository);
+
+  OverrideLock.Acquire;
+  Try
+    i := FindEncodingOverride(inRepository, inPath);
+
+    If i < 0 Then
+    Begin
+      If (Not inSetBlob Or Not Assigned(inBlobEncoding)) And (Not inSetWorkTree Or Not Assigned(inWorkTreeEncoding)) Then
+      Begin
+        Inc(EncodingGeneration);
+
+        Exit;
+      End;
+
+      item := TEncodingOverride.Create;
+
+      item.repository := inRepository;
+      item.path := inPath;
+
+      workdir := git_repository_workdir(inRepository);
+
+      If Assigned(workdir) Then
+        item.workdir := String(UTF8String(workdir));
+
+      LogLibGit2Call(context, 'git_repository_workdir');
+
+      Overrides.Add(item);
+    End
+    Else
+      item := Overrides[i];
+
+    If inSetBlob Then
+    Begin
+      FreeAndNil(item.blobencoding);
+
+      If Assigned(inBlobEncoding) Then
+        item.blobencoding := TEncoding.GetEncoding(inBlobEncoding.CodePage);
+    End;
+
+    If inSetWorkTree Then
+    Begin
+      FreeAndNil(item.worktreeencoding);
+
+      If Assigned(inWorkTreeEncoding) Then
+        item.worktreeencoding := TEncoding.GetEncoding(inWorkTreeEncoding.CodePage);
+    End;
+
+    If Not Assigned(item.blobencoding) And Not Assigned(item.worktreeencoding) Then
+      Overrides.Delete(Overrides.IndexOf(item));
+
+    Inc(EncodingGeneration);
+  Finally
+    OverrideLock.Release;
+  End;
+End;
+
+Procedure SetRepoEncodingOverride(Const inRepository: Pgit_repository; Const inPath: String;
+  Const inBlobEncoding, inWorkTreeEncoding: TEncoding);
+Begin
+  UpdateEncodingOverride(inRepository, inPath, inBlobEncoding, True, inWorkTreeEncoding, True);
+End;
+
+Procedure SetRepoBlobEncoding(Const inRepository: Pgit_repository; Const inPath: String;
+  Const inEncoding: TEncoding);
+Begin
+  UpdateEncodingOverride(inRepository, inPath, inEncoding, True, nil, False);
+End;
+
+Procedure SetRepoWorkTreeEncoding(Const inRepository: Pgit_repository; Const inPath: String;
+  Const inEncoding: TEncoding);
+Begin
+  UpdateEncodingOverride(inRepository, inPath, nil, False, inEncoding, True);
+End;
+
+Procedure ClearRepoEncodingOverrides(Const inRepository: Pgit_repository; Const inPath: String);
+Var
+  i: Integer;
+  changed: Boolean;
 Begin
   If Not Assigned(inRepository) Then
     Exit;
 
   OverrideLock.Acquire;
   Try
+    changed := False;
+
     For i := Overrides.Count - 1 DownTo 0 Do
-      If Overrides[i].repository = inRepository Then
+      If (Overrides[i].repository = inRepository) And
+        (inPath.IsEmpty Or (Overrides[i].path = inPath)) Then
+      Begin
         Overrides.Delete(i);
+
+        changed := True;
+      End;
+
+    If changed Then
+      Inc(EncodingGeneration);
+  Finally
+    OverrideLock.Release;
+  End;
+End;
+
+Function GetRepoBlobEncoding(Const inRepository: Pgit_repository; Const inPath: String): TEncoding;
+Var
+  i: Integer;
+Begin
+  Result := nil;
+
+  OverrideLock.Acquire;
+  Try
+    i := FindEncodingOverride(inRepository, inPath);
+
+    If i >= 0 Then
+      Result := Overrides[i].blobencoding;
+  Finally
+    OverrideLock.Release;
+  End;
+End;
+
+Function GetRepoWorkTreeEncoding(Const inRepository: Pgit_repository; Const inPath: String): TEncoding;
+Var
+  i: Integer;
+Begin
+  Result := nil;
+
+  OverrideLock.Acquire;
+  Try
+    i := FindEncodingOverride(inRepository, inPath);
+
+    If i >= 0 Then
+      Result := Overrides[i].worktreeencoding;
   Finally
     OverrideLock.Release;
   End;
@@ -290,55 +449,15 @@ Begin
     Result := TEncoding.GetEncoding(inName);
 End;
 
-Procedure SetWorkTreeEncodingOverride(Const inOwner: TObject; Const inRepository: Pgit_repository;
-  Const inPath: String; Const inEncoding: TEncoding);
-Var
-  item: TEncodingOverride;
-  context: TAEGitRepositoryContext;
-  i: Integer;
-Begin
-  context := FindWorkTreeEncodingContext(inRepository);
-
-  OverrideLock.Acquire;
-  Try
-    For i := Overrides.Count - 1 DownTo 0 Do
-      If Overrides[i].owner = inOwner Then
-        Overrides.Delete(i);
-
-    If Assigned(inEncoding) Then
-    Begin
-      item := TEncodingOverride.Create;
-
-      item.owner := inOwner;
-      item.repository := inRepository;
-
-      If Assigned(inRepository) Then
-      Begin
-        item.workdir := String(UTF8String(git_repository_workdir(inRepository)));
-
-        LogLibGit2Call(context, 'git_repository_workdir');
-      End;
-
-      item.path := inPath;
-      item.codepage := inEncoding.CodePage;
-
-      Overrides.Add(item);
-    End;
-  Finally
-    OverrideLock.Release;
-  End;
-End;
-
 Function FilterCheck(inFilter: PEncodingFilter; outPayload: PPointer; inSource: Pointer; inValues: PPAnsiChar): Integer; Cdecl;
 Var
   payload: PFilterPayload;
   value: PAnsiChar;
   repository: Pgit_repository;
   context: TAEGitRepositoryContext;
-  name, path, normalized, workdir: String;
-  codepage: Cardinal;
-  i: Integer;
-  found, hasvalue: Boolean;
+  name, path, normalized: String;
+  blobencoding, worktreeencoding, defaultencoding: TEncoding;
+  hasvalue: Boolean;
 Begin
   Result := GIT_PASSTHROUGH;
   context := nil;
@@ -352,74 +471,68 @@ Begin
 
     LogLibGit2Call(context, 'git_filter_source_path');
 
-    workdir := '';
-
-    If Assigned(repository) Then
-    Begin
-      workdir := String(UTF8String(git_repository_workdir(repository)));
-
-      LogLibGit2Call(context, 'git_repository_workdir');
-    End;
-
-    found := False;
-    codepage := 0;
-
-    OverrideLock.Acquire;
-    Try
-      For i := Overrides.Count - 1 DownTo 0 Do
-        If Not workdir.IsEmpty And SameFileName(Overrides[i].workdir, workdir) And (Overrides[i].path = path) Then
-        Begin
-          codepage := Overrides[i].codepage;
-          found := True;
-
-          Break;
-        End;
-    Finally
-      OverrideLock.Release;
-    End;
-
     If Assigned(inValues) Then
       value := inValues^
     Else
       value := nil;
 
-    If Not found Then
-    Begin
-      hasvalue := HandleGitBool(context, 'git_attr_has_value', git_attr_has_value(value));
+    hasvalue := HandleGitBool(context, 'git_attr_has_value', git_attr_has_value(value));
 
-      If Not hasvalue Then
-        Exit;
+    If hasvalue Then
+      name := String(UTF8String(value))
+    Else
+      name := '';
 
-      name := String(UTF8String(value));
-    End;
+    blobencoding := GetRepoBlobEncoding(repository, path);
+    worktreeencoding := GetRepoWorkTreeEncoding(repository, path);
+
+    defaultencoding := nil;
+
+    If Assigned(context) Then
+      defaultencoding := context.GetDefaultBlobEncoding;
+
+    If Not hasvalue And Not Assigned(blobencoding) And Not Assigned(worktreeencoding) And Not Assigned(defaultencoding) Then
+      Exit;
 
     New(payload);
 
-    payload.encoding := nil;
+    payload.blobencoding := nil;
+    payload.worktreeencoding := nil;
     payload.utf16bom := False;
     Try
       payload.path := path;
       payload.repository := repository;
       payload.context := context;
       payload.mode := git_filter_source_mode(inSource);
-      payload.overrideencoding := found;
+      payload.bloboverride := Assigned(blobencoding);
+      payload.worktreeoverride := Assigned(worktreeencoding);
 
       LogLibGit2Call(context, 'git_filter_source_mode');
 
-      If found Then
-        payload.encoding := TEncoding.GetEncoding(codepage)
+      If Assigned(blobencoding) Then
+        payload.blobencoding := TEncoding.GetEncoding(blobencoding.CodePage)
+      Else If Assigned(defaultencoding) Then
+        payload.blobencoding := TEncoding.GetEncoding(defaultencoding.CodePage)
       Else
+        payload.blobencoding := TEncoding.GetEncoding(TEncoding.UTF8.CodePage);
+
+      If Assigned(worktreeencoding) Then
+        payload.worktreeencoding := TEncoding.GetEncoding(worktreeencoding.CodePage)
+      Else If hasvalue Then
       Begin
         normalized := name.Replace('-', '').Replace('_', '');
         payload.utf16bom := SameText(normalized, 'UTF16');
-        payload.encoding := GetWorkTreeEncoding(name);
-      End;
+        payload.worktreeencoding := GetWorkTreeEncoding(name);
+      End
+      Else
+        payload.worktreeencoding := TEncoding.GetEncoding(payload.blobencoding.CodePage);
 
       outPayload^ := payload;
 
       Result := 0;
     Except
-      payload.encoding.Free;
+      payload.blobencoding.Free;
+      payload.worktreeencoding.Free;
 
       Dispose(payload);
 
@@ -522,7 +635,7 @@ End;
 
 Function ConvertContent(Const inPayload: PFilterPayload; Const inBytes: TBytes): TBytes;
 Var
-  encoding: TEncoding;
+  sourceencoding: TEncoding;
   bytes: TBytes;
   text: String;
   bom: Integer;
@@ -532,16 +645,9 @@ Begin
   If Length(inBytes) = 0 Then
     Exit;
 
-  encoding := inPayload.encoding;
-
-  If Not inPayload.overrideencoding And (encoding.CodePage = TEncoding.UTF8.CodePage) Then
-  Begin
-    Result := Copy(inBytes);
-
-    Exit;
-  End;
-
-  If Not inPayload.overrideencoding And IsLegacyUTF8BOM(inBytes, encoding) Then
+  // Nothing to convert when both sides use the same encoding. This also keeps
+  // legacy repositories without a working-tree-encoding attribute byte-exact.
+  If (inPayload.blobencoding.CodePage = inPayload.worktreeencoding.CodePage) And Not inPayload.utf16bom Then
   Begin
     Result := Copy(inBytes);
 
@@ -552,11 +658,14 @@ Begin
 
   If inPayload.mode = GIT_FILTER_TO_ODB Then
   Begin
+    // Work tree bytes -> text -> blob bytes
+    sourceencoding := inPayload.worktreeencoding;
+
     If inPayload.utf16bom Then
     Begin
       If (Length(inBytes) < 2) Or Not (((inBytes[0] = $FF) And (inBytes[1] = $FE)) Or ((inBytes[0] = $FE) And (inBytes[1] = $FF))) Then
       Begin
-        If Not inPayload.overrideencoding And MatchesIndexedContent(inPayload, inBytes, Result) Then
+        If Not inPayload.worktreeoverride And MatchesIndexedContent(inPayload, inBytes, Result) Then
           Exit;
 
         Raise EEncodingError.Create('UTF-16 content must begin with a byte order mark');
@@ -565,38 +674,49 @@ Begin
       bom := 2;
 
       If inBytes[0] = $FE Then
-        encoding := TEncoding.BigEndianUnicode;
+        sourceencoding := TEncoding.BigEndianUnicode;
     End
-    Else If (encoding.CodePage = 1200) Or (encoding.CodePage = 1201) Then
+    Else If (sourceencoding.CodePage = 1200) Or (sourceencoding.CodePage = 1201) Then
       If (Length(inBytes) >= 2) And (((inBytes[0] = $FF) And (inBytes[1] = $FE)) Or ((inBytes[0] = $FE) And (inBytes[1] = $FF))) Then
         Raise EEncodingError.Create('A byte order mark is not allowed for UTF-16LE or UTF-16BE');
 
     If Length(inBytes) = bom Then
       text := ''
     Else
-      text := DecodeGitBytes(@inBytes[bom], Length(inBytes) - bom, encoding);
+      text := DecodeGitBytes(@inBytes[bom], Length(inBytes) - bom, sourceencoding);
 
-    Result := TEncoding.UTF8.GetBytes(text);
+    bytes := inPayload.blobencoding.GetBytes(text);
 
-    If TEncoding.UTF8.GetString(Result) <> text Then
-      Raise EEncodingError.Create('Input contains invalid Unicode');
+    If inPayload.blobencoding.GetString(bytes) <> text Then
+      Raise EEncodingError.Create('Content cannot be represented in the blob encoding');
+
+    Result := bytes;
   End
   Else
   Begin
-    // An explicit override describes the encoding of the stored blob itself
-    // (legacy repositories whose ODB is not UTF-8). Decode and re-encode with
-    // that encoding so the work tree receives the same legacy bytes back.
-    // Files driven by a working-tree-encoding attribute keep a UTF-8 ODB and
-    // take the other branch below.
-    If inPayload.overrideencoding Then
-      text := DecodeGitBytes(@inBytes[0], Length(inBytes), encoding)
-    Else
-      text := DecodeGitBytes(@inBytes[0], Length(inBytes));
+    // Blob bytes -> text -> work tree bytes
+    Try
+      text := DecodeGitBytes(@inBytes[0], Length(inBytes), inPayload.blobencoding);
+      bytes := inPayload.worktreeencoding.GetBytes(text);
+    Except
+      On E: EEncodingError Do
+      Begin
+        // Incompatible stored source data: preserve the original bytes
+        // instead of replacing or losing content during checkout.
+        Result := Copy(inBytes);
 
-    bytes := encoding.GetBytes(text);
+        Exit;
+      End;
+    End;
 
-    If encoding.GetString(bytes) <> text Then
-      Raise EEncodingError.Create('Content cannot be represented in the working tree encoding');
+    If inPayload.worktreeencoding.GetString(bytes) <> text Then
+    Begin
+      // Unrepresentable source data in the declared working-tree encoding.
+      // Keep the stored bytes intact rather than writing replacement data.
+      Result := Copy(inBytes);
+
+      Exit;
+    End;
 
     If inPayload.utf16bom Then
     Begin
@@ -753,7 +873,8 @@ Begin
 
   If Assigned(payload) Then
   Begin
-    payload.encoding.Free;
+    payload.blobencoding.Free;
+    payload.worktreeencoding.Free;
 
     Dispose(payload);
   End;
@@ -826,6 +947,90 @@ Begin
   FilterRegistered := False;
 End;
 
+Function IsNonUtf8WorkTreeEncoding(Const inName: String): Boolean;
+Var
+  normalized: String;
+Begin
+  normalized := inName.Replace('-', '').Replace('_', '');
+
+  Result := Not SameText(normalized, 'UTF8');
+End;
+
+Procedure InvalidateEncodingStats(Const inRepository: Pgit_repository; Const inContext: TAEGitRepositoryContext);
+Var
+  index: Pgit_index;
+  entry: Pgit_index_entry;
+  copied: git_index_entry;
+  value: PAnsiChar;
+  count, a: NativeUInt;
+  stage: Cardinal;
+  result: Integer;
+Begin
+  If Not Assigned(inRepository) Then
+    Exit;
+
+  index := nil;
+
+  result := git_repository_index(@index, inRepository);
+
+  LogLibGit2Call(inContext, 'git_repository_index');
+
+  If (result <> 0) Or Not Assigned(index) Then
+    Exit;
+
+  Try
+    git_attr_cache_flush(inRepository);
+
+    LogLibGit2Call(inContext, 'git_attr_cache_flush');
+
+    count := git_index_entrycount(index);
+
+    LogLibGit2Call(inContext, 'git_index_entrycount');
+
+    For a := count DownTo 1 Do
+    Begin
+      entry := git_index_get_byindex(index, a - 1);
+
+      LogLibGit2Call(inContext, 'git_index_get_byindex');
+
+      If Not Assigned(entry) Then
+        Continue;
+
+      stage := (entry^.flags And GIT_INDEX_ENTRY_STAGEMASK) Shr GIT_INDEX_ENTRY_STAGESHIFT;
+
+      If stage <> 0 Then
+        Continue;
+
+      value := nil;
+
+      result := git_attr_get(@value, inRepository, GIT_ATTR_CHECK_FILE_THEN_INDEX, entry^.path, 'working-tree-encoding');
+      
+      LogLibGit2Call(inContext, 'git_attr_get');
+
+      If result <> 0 Then
+        Continue;
+
+      If Not HandleGitBool(inContext, 'git_attr_has_value', git_attr_has_value(value)) Then
+        Continue;
+
+      If Not IsNonUtf8WorkTreeEncoding(String(UTF8String(value))) Then
+        Continue;
+
+      copied := entry^;
+      copied.ctime.seconds := 0;
+      copied.ctime.nanoseconds := 0;
+      copied.mtime.seconds := 0;
+      copied.mtime.nanoseconds := 0;
+      copied.file_size := 0;
+
+      HandleGitOutput(inContext, 'git_index_add', git_index_add(index, @copied));
+    End;
+  Finally
+    git_index_free(index);
+    LogLibGit2Call(inContext, 'git_index_free');
+  End;
+End;
+
 Procedure RegisterWorkTreeEncodingContext(Const inRepository: Pgit_repository; Const inContext: TAEGitRepositoryContext);
 Var
   item: TEncodingContext;
@@ -854,6 +1059,8 @@ Begin
   Finally
     OverrideLock.Release;
   End;
+
+  InvalidateEncodingStats(inRepository, inContext);
 End;
 
 Procedure UnregisterWorkTreeEncodingContext(Const inRepository: Pgit_repository);

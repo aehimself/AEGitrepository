@@ -11,7 +11,7 @@ Unit AE.GitRepository.SubModule;
 Interface
 
 Uses AE.GitRepository.Base, AE.GitRepository.Context, AE.GitRepository.TypeDef, AE.GitRepository.RefreshableObject,
-     System.Generics.Collections;
+     System.Generics.Collections, System.SysUtils;
 
 Type
   TAEGitSubmodule = Class;
@@ -57,6 +57,7 @@ Type
     Function GetWorkDirHash: String;
   protected
     Procedure DoLibGit2Call(Const inMethod: String; Const inErrorCode: TAEGitErrorCode = geOK); Override;
+    Function GetDefaultBlobEncoding: TEncoding; Override;
     Procedure RefreshSubmodules; Override;
   public
     Constructor Create(Const inContext: TAEGitRepositoryContext; Const inPath: String); ReIntroduce; Virtual;
@@ -78,7 +79,7 @@ Type
 
 Implementation
 
-Uses System.SysUtils, libgit2, AE.GitRepository.Libgit2Callbacks, AE.GitRepository.Encoding;
+Uses libgit2, AE.GitRepository.Libgit2Callbacks, AE.GitRepository.Encoding;
 
 //
 // TAEGitSubmodules
@@ -228,6 +229,14 @@ Begin
   _parentcontext.DoLibGit2Call(inMethod, inErrorCode);
 End;
 
+Function TAEGitSubmodule.GetDefaultBlobEncoding: TEncoding;
+Begin
+  Result := inherited GetDefaultBlobEncoding;
+
+  If Not Assigned(Result) And Assigned(_parentcontext) Then
+    Result := _parentcontext.GetDefaultBlobEncoding;
+End;
+
 Procedure TAEGitSubmodule.RefreshSubmodules;
 Begin
   _submodules.Refresh(False);
@@ -244,7 +253,7 @@ Begin
 
   If Assigned(LibGit2Repository) Then
   Begin
-    ClearWorkTreeEncodingOverrides(LibGit2Repository);
+    ClearRepoEncodingOverrides(LibGit2Repository);
     git_repository_free(LibGit2Repository);
 
     _parentcontext.DoLibGit2Call('git_repository_free');

@@ -18,20 +18,27 @@ Type
   strict private
     _branches: TAEGitBranches;
     _commitdecorationcache: TAEGitCommitDecorationCache;
+    _defaultblobencoding: TEncoding;
     _remotes: TAEGitRemotes;
     _repo: Pgit_repository;
     _settings: TAEGitRepositorySettings;
     _stashes: TAEGitStashes;
     _worktree: TAEGitWorkTree;
+    Function GetBlobEncoding(Const inGitPath: String): TEncoding;
+    Function GetWorkTreeEncoding(Const inGitPath: String): TEncoding;
     Function GetConflictBlobEncoding(Const inGitPath: String): TEncoding;
     Function GetConflictWorkTreePath(Const inGitPath: String): String;
     Procedure StageResolvedConflict(Const inIndex: Pgit_index; Const inGitPath: String);
+    Procedure SetBlobEncoding(Const inGitPath: String; Const inEncoding: TEncoding);
+    Procedure SetDefaultBlobEncoding(Const inEncoding: TEncoding);
+    Procedure SetWorkTreeEncoding(Const inGitPath: String; Const inEncoding: TEncoding);
     Function GetCommitDecorationCache: TAEGitCommitDecorationCache;
   strict protected
     Procedure ClearRepositoryObjects;
   protected
     Procedure ClearCommitDecoCache;
     Procedure DoLibGit2Call(Const inMethod: String; Const inErrorCode: TAEGitErrorCode = geOK); Virtual;
+    Function GetDefaultBlobEncoding: TEncoding; Virtual;
     Procedure RefreshCommitDecoCache;
     Procedure RefreshSubmodules; Virtual;
     Procedure SplitBranchName(Var outBranchName: String; Var outRemote: String);
@@ -49,11 +56,15 @@ Type
   public
     Constructor Create; ReIntroduce; Virtual;
     Destructor Destroy; Override;
+    Procedure ClearEncodingOverrides(Const inGitPath: String = '');
+    Property BlobEncoding[Const inGitPath: String]: TEncoding Read GetBlobEncoding Write SetBlobEncoding;
     Property Branches: TAEGitBranches Read _branches;
+    Property DefaultBlobEncoding: TEncoding Read GetDefaultBlobEncoding Write SetDefaultBlobEncoding;
     Property Remotes: TAEGitRemotes Read _remotes;
     Property Settings: TAEGitRepositorySettings Read _settings;
     Property Stashes: TAEGitStashes Read _stashes;
     Property WorkTree: TAEGitWorkTree Read _worktree;
+    Property WorkTreeEncoding[Const inGitPath: String]: TEncoding Read GetWorkTreeEncoding Write SetWorkTreeEncoding;
   End;
 
 Implementation
@@ -504,6 +515,7 @@ Begin
 
   _branches := TAEGitBranches.Create(Self);
   _commitdecorationcache := TAEGitCommitDecorationCache.Create;
+  _defaultblobencoding := nil;
   _remotes := TAEGitRemotes.Create(Self);
   _settings := TAEGitRepositorySettings.Create;
   _stashes := TAEGitStashes.Create(Self);
@@ -526,7 +538,7 @@ Destructor TAEGitRepositoryBase.Destroy;
 Begin
   If Assigned(_repo) Then
   Begin
-    ClearWorkTreeEncodingOverrides(_repo);
+    ClearRepoEncodingOverrides(_repo);
 
     git_repository_free(_repo);
 
@@ -539,6 +551,7 @@ Begin
   FreeAndNil(_stashes);
   FreeAndNil(_settings);
   FreeAndNil(_remotes);
+  FreeAndNil(_defaultblobencoding);
   FreeAndNil(_commitdecorationcache);
   FreeAndNil(_branches);
 
@@ -551,7 +564,10 @@ Begin
     Exit;
 
   If Assigned(_repo) Then
+  Begin
+    ClearRepoEncodingOverrides(_repo);
     UnregisterWorkTreeEncodingContext(_repo);
+  End;
 
   _repo := inRepository;
 
@@ -584,19 +600,58 @@ Begin
   _worktree.Clear;
 End;
 
-Function TAEGitRepositoryBase.GetConflictBlobEncoding(Const inGitPath: String): TEncoding;
-Var
-  wtfile: TAEGitWorkTreeFile;
+Function TAEGitRepositoryBase.GetBlobEncoding(Const inGitPath: String): TEncoding;
 Begin
-  Result := nil;
+  Result := GetRepoBlobEncoding(_repo, inGitPath);
 
-  For wtfile In _worktree.Files(inGitPath) Do
-    If Assigned(wtfile.ContentEncoding) Then
-    Begin
-      Result := wtfile.ContentEncoding;
+  If Not Assigned(Result) Then
+    Result := GetDefaultBlobEncoding;
+End;
 
-      Break;
-    End;
+Function TAEGitRepositoryBase.GetDefaultBlobEncoding: TEncoding;
+Begin
+  Result := _defaultblobencoding;
+End;
+
+Function TAEGitRepositoryBase.GetWorkTreeEncoding(Const inGitPath: String): TEncoding;
+Begin
+  Result := GetRepoWorkTreeEncoding(_repo, inGitPath);
+End;
+
+Procedure TAEGitRepositoryBase.SetBlobEncoding(Const inGitPath: String; Const inEncoding: TEncoding);
+Begin
+  SetRepoBlobEncoding(_repo, inGitPath, inEncoding);
+End;
+
+Procedure TAEGitRepositoryBase.SetDefaultBlobEncoding(Const inEncoding: TEncoding);
+Begin
+  If Assigned(_defaultblobencoding) And Assigned(inEncoding) And (_defaultblobencoding.CodePage = inEncoding.CodePage) Then
+    Exit;
+
+  If Not Assigned(_defaultblobencoding) And Not Assigned(inEncoding) Then
+    Exit;
+
+  FreeAndNil(_defaultblobencoding);
+
+  If Assigned(inEncoding) Then
+    _defaultblobencoding := TEncoding.GetEncoding(inEncoding.CodePage);
+
+  BumpEncodingGeneration;
+End;
+
+Procedure TAEGitRepositoryBase.SetWorkTreeEncoding(Const inGitPath: String; Const inEncoding: TEncoding);
+Begin
+  SetRepoWorkTreeEncoding(_repo, inGitPath, inEncoding);
+End;
+
+Procedure TAEGitRepositoryBase.ClearEncodingOverrides(Const inGitPath: String);
+Begin
+  ClearRepoEncodingOverrides(_repo, inGitPath);
+End;
+
+Function TAEGitRepositoryBase.GetConflictBlobEncoding(Const inGitPath: String): TEncoding;
+Begin
+  Result := Self.BlobEncoding[inGitPath];
 End;
 
 Function TAEGitRepositoryBase.GetConflictWorkTreePath(Const inGitPath: String): String;

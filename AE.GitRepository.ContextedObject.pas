@@ -19,6 +19,7 @@ Type
     Function DecodePatch(Const inBuffer: git_buf; Const inDiff: Pgit_diff; Const inRepository: Pgit_repository; Const inEncoding: TEncoding; Const inWorkTreePatch: Boolean): String;
     Function GetDiffFileEncoding(Const inFile: git_diff_file; Const inRepository: Pgit_repository; Const inEncoding: TEncoding): TEncoding;
     Function GetPatchString(Const inDiff: Pgit_diff; Const inRepository: Pgit_repository; Const inEncoding: TEncoding; Const inWorkTreePatch: Boolean = False): String;
+    Function GetWorkTreeDiffIndex: Pgit_index;
   strict protected
     Function GetBlobContent(Const inOid: Pgit_oid; Const inRepository: Pgit_repository; Const inEncoding: TEncoding = nil): String;
     Function GetFileContentFromTree(Const inTree: Pgit_tree; Const inGitPath: String; Const inRepository: Pgit_repository; Const inEncoding: TEncoding = nil): String;
@@ -342,11 +343,89 @@ Begin
   End;
 End;
 
+Function TAEGitRepositoryContextedObject.GetWorkTreeDiffIndex: Pgit_index;
+Var
+  index, filteredindex: Pgit_index;
+  entry: Pgit_index_entry;
+  copied: git_index_entry;
+  count, a: NativeUInt;
+  stage: Cardinal;
+Begin
+  index := nil;
+
+  Context.HandleLibGit2Output('git_repository_index', git_repository_index(@index, Context.Repository));
+
+  If Not Assigned(index) Then
+  Begin
+    Result := nil;
+
+    Exit;
+  End;
+
+  If Not Context.HandleLibGit2Bool('git_index_has_conflicts', git_index_has_conflicts(index)) Then
+  Begin
+    Result := index;
+
+    Exit;
+  End;
+
+  filteredindex := nil;
+
+  Try
+    Context.HandleLibGit2Output('git_index_new', git_index_new(@filteredindex));
+
+    Try
+      count := git_index_entrycount(index);
+
+      Context.DoLibGit2Call('git_index_entrycount');
+
+      For a := 0 To count - 1 Do
+      Begin
+        entry := git_index_get_byindex(index, a);
+
+        Context.DoLibGit2Call('git_index_get_byindex');
+
+        If Not Assigned(entry) Then
+          Continue;
+
+        stage := (entry^.flags And GIT_INDEX_ENTRY_STAGEMASK) Shr GIT_INDEX_ENTRY_STAGESHIFT;
+
+        If stage = 0 Then
+          Context.HandleLibGit2Output('git_index_add', git_index_add(filteredindex, entry))
+        Else If stage = 2 Then
+        Begin
+          copied := entry^;
+
+          GIT_INDEX_ENTRY_STAGE_SET(copied, 0);
+
+          Context.HandleLibGit2Output('git_index_add', git_index_add(filteredindex, @copied));
+        End;
+      End;
+    Except
+      If Assigned(filteredindex) Then
+      Begin
+        git_index_free(filteredindex);
+
+        Context.DoLibGit2Call('git_index_free');
+      End;
+
+      Raise;
+    End;
+  Finally
+    git_index_free(index);
+
+    Context.DoLibGit2Call('git_index_free');
+  End;
+
+  Result := filteredindex;
+End;
+
 Function TAEGitRepositoryContextedObject.GetPatchFromWorkTree(Const inFileNames: TArray<String>; Const inStagedPatch: Boolean; Const inEncoding: TEncoding): String;
 Var
   diff: Pgit_diff;
   head: Pgit_object;
   tree: Pgit_tree;
+  worktreeindex: Pgit_index;
   options: git_diff_options;
   utffilenames: TArray<UTF8String>;
   filenames: TArray<PAnsiChar>;
@@ -390,7 +469,19 @@ Begin
     End;
   End
   Else
-    Context.HandleLibGit2Output('git_diff_index_to_workdir', git_diff_index_to_workdir(@diff, Context.Repository, nil, @options));
+  Begin
+    worktreeindex := Self.GetWorkTreeDiffIndex;
+    Try
+      Context.HandleLibGit2Output('git_diff_index_to_workdir', git_diff_index_to_workdir(@diff, Context.Repository, worktreeindex, @options));
+    Finally
+      If Assigned(worktreeindex) Then
+      Begin
+        git_index_free(worktreeindex);
+
+        Context.DoLibGit2Call('git_index_free');
+      End;
+    End;
+  End;
 
   Try
     Result := GetPatchString(diff, Context.Repository, inEncoding, Not inStagedPatch);

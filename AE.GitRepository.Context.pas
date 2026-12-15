@@ -10,7 +10,7 @@ Unit AE.GitRepository.Context;
 
 Interface
 
-Uses libgit2, AE.GitRepository.TypeDef, AE.GitRepository.Settings;
+Uses libgit2, AE.GitRepository.TypeDef, AE.GitRepository.Settings, System.SysUtils;
 
 Type
   TAEGitRepositoryContext = Class
@@ -39,9 +39,12 @@ Type
     Function CommitBranches(COnst inCommitHash: String): TArray<String>;
     Function CommitIsHead(Const inCommitHash: String): Boolean;
     Function CommitTags(Const inCommitHash: String): TArray<String>;
+    Function GetBlobEncoding(Const inGitPath: String): TEncoding;
     Function GetCurrentBranchName: String;
+    Function GetDefaultBlobEncoding: TEncoding;
     Function GetDefaultRemoteName: String;
     Function GetSettings: TAEGitRepositorySettings;
+    Function GetWorkTreeEncoding(Const inGitPath: String): TEncoding;
     Function GetStashCommit(Const inStashHash: String): Pgit_commit;
     Function HandleLibGit2Bool(Const inMethod: String; Const inCommandResult: Integer; Const inAcceptableErrorCodes: TAEGitErrorCodes = []): Boolean; Overload;
     Function HandleLibGit2Bool(Const inMethod: String; Const inCommandResult: Boolean): Boolean; Overload;
@@ -54,7 +57,7 @@ Type
 
 Implementation
 
-Uses System.SysUtils, System.Generics.Collections, AE.GitRepository.Base, AE.GitRepository.Exception, AE.GitRepository.HeadTarget,
+Uses System.Generics.Collections, AE.GitRepository.Base, AE.GitRepository.Exception, AE.GitRepository.HeadTarget,
      AE.GitRepository.Branch, AE.GitRepository.Remote;
 
 Type
@@ -81,6 +84,21 @@ Begin
 
   If Assigned(remote) Then
     Result := remote.Name;
+End;
+
+Function TAEGitRepositoryContextHelper.GetBlobEncoding(Const inGitPath: String): TEncoding;
+Begin
+  Result := TAEGitRepositoryBaseAccess(Self As TAEGitRepositoryBase).BlobEncoding[inGitPath];
+End;
+
+Function TAEGitRepositoryContextHelper.GetDefaultBlobEncoding: TEncoding;
+Begin
+  Result := TAEGitRepositoryBaseAccess(Self As TAEGitRepositoryBase).DefaultBlobEncoding;
+End;
+
+Function TAEGitRepositoryContextHelper.GetWorkTreeEncoding(Const inGitPath: String): TEncoding;
+Begin
+  Result := TAEGitRepositoryBaseAccess(Self As TAEGitRepositoryBase).WorkTreeEncoding[inGitPath];
 End;
 
 Function TAEGitRepositoryContextHelper.OidToString(Const inOid: Pgit_oid): String;
