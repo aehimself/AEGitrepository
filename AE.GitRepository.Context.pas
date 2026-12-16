@@ -57,8 +57,8 @@ Type
 
 Implementation
 
-Uses System.Generics.Collections, AE.GitRepository.Base, AE.GitRepository.Exception, AE.GitRepository.HeadTarget,
-     AE.GitRepository.Branch, AE.GitRepository.Remote;
+Uses System.Generics.Collections, AE.GitRepository.Base, AE.GitRepository.Encoding, AE.GitRepository.Exception,
+     AE.GitRepository.HeadTarget, AE.GitRepository.Branch, AE.GitRepository.Remote;
 
 Type
   TAEGitRepositoryBaseAccess = Class(TAEGitRepositoryBase)
@@ -348,9 +348,14 @@ Var
   count, a: Integer;
   status: Pgit_status_entry;
 Begin
+  // Status is observational with respect to index paths, modes, stages and
+  // OIDs. Refresh encoding statistics only when the effective encoding policy
+  // actually changed; never let a status refresh update index metadata.
+  SyncRepositoryEncodingPolicy(Self.Repository, Self);
+
   HandleLibGit2Output('git_status_options_init', git_status_options_init(@options, GIT_STATUS_OPTIONS_VERSION));
 
-  options.flags := GIT_STATUS_OPT_INCLUDE_UNTRACKED Or GIT_STATUS_OPT_RECURSE_UNTRACKED_DIRS Or GIT_STATUS_OPT_UPDATE_INDEX;
+  options.flags := GIT_STATUS_OPT_INCLUDE_UNTRACKED Or GIT_STATUS_OPT_RECURSE_UNTRACKED_DIRS;
 
   If inExcludeSubmodules Then
     options.flags := options.flags Or GIT_STATUS_OPT_EXCLUDE_SUBMODULES;

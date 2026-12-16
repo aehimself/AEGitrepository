@@ -637,6 +637,9 @@ Begin
     _defaultblobencoding := TEncoding.GetEncoding(inEncoding.CodePage);
 
   BumpEncodingGeneration;
+
+  If Assigned(_repo) Then
+    InvalidateRepositoryEncodingStats(_repo, '');
 End;
 
 Procedure TAEGitRepositoryBase.SetWorkTreeEncoding(Const inGitPath: String; Const inEncoding: TEncoding);

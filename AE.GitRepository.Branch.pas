@@ -1,4 +1,4 @@
-﻿{
+{
   AEGitRepository © 2026 by Akos Eigler is licensed under CC BY 4.0.
   To view a copy of this license, visit http://creativecommons.org/licenses/by/4.0/
 
@@ -11,7 +11,7 @@ Unit AE.GitRepository.Branch;
 Interface
 
 Uses AE.GitRepository.HeadTarget, AE.GitRepository.Context, AE.GitRepository.Commit, AE.GitRepository.RefreshableObject,
-     System.Generics.Collections;
+     System.Generics.Collections, libgit2;
 
 Type
   TAEGitBranch = Class(TAEGitHeadTarget)
@@ -21,6 +21,10 @@ Type
     _local: Boolean;
     _name: String;
     _outgoingcommits: Integer;
+    Function AttributePathBaseName(Const inPath: String): String;
+    Procedure DeleteCheckoutWorkFiles;
+    Procedure InvalidateCheckoutIndexStats;
+    Function TreesHaveAttributeChanges(Const inTarget: Pgit_object): Boolean;
   strict protected
     Procedure InternalCheckout; Override;
   public
@@ -72,7 +76,7 @@ Type
 
 Implementation
 
-Uses libgit2, System.SysUtils, AE.GitRepository.Exception, AE.GitRepository.TypeDef, AE.GitRepository.Libgit2Callbacks;
+Uses System.SysUtils, System.IOUtils, AE.GitRepository.Exception, AE.GitRepository.TypeDef, AE.GitRepository.Libgit2Callbacks;
 
 //
 // TAEGitBranch
@@ -120,14 +124,213 @@ Begin
   inherited;
 End;
 
+Function TAEGitBranch.AttributePathBaseName(Const inPath: String): String;
+Var
+  slash: Integer;
+Begin
+  slash := inPath.LastIndexOf('/');
+
+  If slash < 0 Then
+    Result := inPath
+  Else
+    Result := inPath.Substring(slash + 1);
+End;
+
+Procedure TAEGitBranch.InvalidateCheckoutIndexStats;
+Var
+  idx: Pgit_index;
+  entry: Pgit_index_entry;
+  copied: git_index_entry;
+  count, a: Integer;
+  stage: Cardinal;
+Begin
+  idx := nil;
+
+  If Not Context.HandleLibGit2Output('git_repository_index', git_repository_index(@idx, Context.Repository), [geError, geNotFound]) Then
+    Exit;
+
+  Try
+    count := Integer(git_index_entrycount(idx));
+
+    Context.DoLibGit2Call('git_index_entrycount');
+
+    For a := 0 To count - 1 Do
+    Begin
+      entry := git_index_get_byindex(idx, a);
+
+      Context.DoLibGit2Call('git_index_get_byindex');
+
+      If Not Assigned(entry) Then
+        Continue;
+
+      stage := (entry^.flags And GIT_INDEX_ENTRY_STAGEMASK) Shr GIT_INDEX_ENTRY_STAGESHIFT;
+
+      If stage <> 0 Then
+        Continue;
+
+      copied := entry^;
+      copied.ctime.seconds := 0;
+      copied.ctime.nanoseconds := 0;
+      copied.mtime.seconds := 0;
+      copied.mtime.nanoseconds := 0;
+      copied.file_size := 0;
+
+      Context.HandleLibGit2Output('git_index_add', git_index_add(idx, @copied));
+    End;
+
+    Context.HandleLibGit2Output('git_index_write', git_index_write(idx));
+  Finally
+    git_index_free(idx);
+
+    Context.DoLibGit2Call('git_index_free');
+  End;
+End;
+
+Procedure TAEGitBranch.DeleteCheckoutWorkFiles;
+Var
+  idx: Pgit_index;
+  entry: Pgit_index_entry;
+  count, a: Integer;
+  stage: Cardinal;
+  workdir, path, physical: String;
+  workdirchar: PAnsiChar;
+Begin
+  idx := nil;
+
+  If Not Context.HandleLibGit2Output('git_repository_index', git_repository_index(@idx, Context.Repository), [geError, geNotFound]) Then
+    Exit;
+
+  Try
+    workdirchar := git_repository_workdir(Context.Repository);
+
+    Context.DoLibGit2Call('git_repository_workdir');
+
+    If Not Assigned(workdirchar) Then
+      Exit;
+
+    workdir := String(UTF8String(workdirchar));
+    count := Integer(git_index_entrycount(idx));
+
+    Context.DoLibGit2Call('git_index_entrycount');
+
+    For a := 0 To count - 1 Do
+    Begin
+      entry := git_index_get_byindex(idx, a);
+
+      Context.DoLibGit2Call('git_index_get_byindex');
+
+      If Not Assigned(entry) Then
+        Continue;
+
+      stage := (entry^.flags And GIT_INDEX_ENTRY_STAGEMASK) Shr GIT_INDEX_ENTRY_STAGESHIFT;
+
+      If stage <> 0 Then
+        Continue;
+
+      If entry^.mode = GIT_FILEMODE_COMMIT Then
+        Continue;
+
+      path := String(UTF8String(entry^.path));
+
+      If SameText(AttributePathBaseName(path), '.gitattributes') Then
+        Continue;
+
+      physical := TPath.Combine(workdir, path.Replace('/', '\'));
+
+      If FileExists(physical) Then
+        Try
+          TFile.Delete(physical);
+        Except
+          // Best effort; checkout will still overwrite writable files.
+        End;
+    End;
+  Finally
+    git_index_free(idx);
+
+    Context.DoLibGit2Call('git_index_free');
+  End;
+End;
+
+Function TAEGitBranch.TreesHaveAttributeChanges(Const inTarget: Pgit_object): Boolean;
+Var
+  oldobject, newobject: Pgit_object;
+  diff: Pgit_diff;
+  count, a: Integer;
+  delta: Pgit_diff_delta;
+  oldpath, newpath: String;
+Begin
+  Result := False;
+  oldobject := nil;
+  newobject := nil;
+  diff := nil;
+
+  If Not Context.HandleLibGit2Output('git_revparse_single', git_revparse_single(@oldobject, Context.Repository, 'HEAD^{tree}'), [geNotFound, geUnbornBranch]) Then
+    Exit;
+
+  Try
+    If Not Context.HandleLibGit2Output('git_object_peel', git_object_peel(@newobject, inTarget, GIT_OBJECT_TREE), [gePeel]) Then
+      Exit;
+
+    Try
+      If Not Context.HandleLibGit2Output('git_diff_tree_to_tree', git_diff_tree_to_tree(@diff, Context.Repository, Pgit_tree(oldobject), Pgit_tree(newobject), nil), [geError, geNotFound]) Then
+        Exit;
+
+      Try
+        count := Integer(git_diff_num_deltas(diff));
+
+        Context.DoLibGit2Call('git_diff_num_deltas');
+
+        For a := 0 To count - 1 Do
+        Begin
+          delta := git_diff_get_delta(diff, a);
+
+          Context.DoLibGit2Call('git_diff_get_delta');
+
+          If Not Assigned(delta) Then
+            Continue;
+
+          oldpath := '';
+          newpath := '';
+
+          If Assigned(delta^.old_file.path) Then
+            oldpath := String(UTF8String(delta^.old_file.path));
+
+          If Assigned(delta^.new_file.path) Then
+            newpath := String(UTF8String(delta^.new_file.path));
+
+          If SameText(AttributePathBaseName(oldpath), '.gitattributes') Or SameText(AttributePathBaseName(newpath), '.gitattributes') Then
+          Begin
+            Result := True;
+
+            Break;
+          End;
+        End;
+      Finally
+        git_diff_free(diff);
+
+        Context.DoLibGit2Call('git_diff_free');
+      End;
+    Finally
+      git_object_free(newobject);
+
+      Context.DoLibGit2Call('git_object_free');
+    End;
+  Finally
+    git_object_free(oldobject);
+
+    Context.DoLibGit2Call('git_object_free');
+  End;
+End;
+
 Procedure TAEGitBranch.InternalCheckout;
 Var
-  options: git_checkout_options;
+  options, forceoptions: git_checkout_options;
   obj: Pgit_object;
   localbranch, remotebranch: Pgit_reference;
   commit: Pgit_annotated_commit;
   remote: String;
   branchname: String;
+  attributechanged: Boolean;
 Begin
   branchname := _name;
   remote := '';
@@ -172,7 +375,27 @@ Begin
   End;
 
   Try
+    attributechanged := TreesHaveAttributeChanges(obj);
+
     Context.HandleLibGit2Output('git_checkout_tree', git_checkout_tree(Context.Repository, obj, @options));
+
+    // A normal checkout does not rewrite a file whose blob OID is unchanged.
+    // When the target tree changes attributes (for example a nested
+    // .gitattributes overriding working-tree-encoding), those files must be
+    // re-materialized through the new TO_WORKTREE filters.
+    If attributechanged Then
+    Begin
+      Context.HandleLibGit2Output('git_attr_cache_flush', git_attr_cache_flush(Context.Repository));
+
+      InvalidateCheckoutIndexStats;
+      DeleteCheckoutWorkFiles;
+
+      Context.HandleLibGit2Output('git_checkout_options_init', git_checkout_options_init(@forceoptions, GIT_CHECKOUT_OPTIONS_VERSION));
+
+      forceoptions.checkout_strategy := GIT_CHECKOUT_FORCE;
+
+      Context.HandleLibGit2Output('git_checkout_tree', git_checkout_tree(Context.Repository, obj, @forceoptions));
+    End;
   Finally
     git_object_free(obj);
 
@@ -192,7 +415,7 @@ Var
   analysis: git_merge_analysis_t;
   preference: git_merge_preference_t;
   oid: Pgit_oid;
-  index: Pgit_index;
+  idx: Pgit_index;
   treeoid, commitoid: git_oid;
   tree: Pgit_tree;
   signature: Pgit_signature;
@@ -274,12 +497,12 @@ Begin
 
             Context.HandleLibGit2Output('git_merge', git_merge(Context.Repository, @theirheads, 1, nil, @checkoutoptions));
 
-            Context.HandleLibGit2Output('git_repository_index', git_repository_index(@index, Context.Repository));
+            Context.HandleLibGit2Output('git_repository_index', git_repository_index(@idx, Context.Repository));
             Try
               If Not Context.SolveConflicts Then
                 Exit;
 
-              Context.HandleLibGit2Output('git_index_write_tree', git_index_write_tree(@treeoid, index));
+              Context.HandleLibGit2Output('git_index_write_tree', git_index_write_tree(@treeoid, idx));
 
               Context.HandleLibGit2Output('git_tree_lookup', git_tree_lookup(@tree, Context.Repository, @treeoid));
               Try
@@ -334,7 +557,7 @@ Begin
                 Context.DoLibGit2Call('git_tree_free');
               End;
             Finally
-              git_index_free(index);
+              git_index_free(idx);
 
               Context.DoLibGit2Call('git_index_free');
             End;
@@ -840,7 +1063,7 @@ End;
 
 Procedure TAEGitBranch.ContinueMerge(inMergeCommitMessage: String = '');
 Var
-  index: Pgit_index;
+  idx: Pgit_index;
   tree: Pgit_tree;
   treeoid, commitoid: git_oid;
   headref, mergeheadref: Pgit_reference;
@@ -859,9 +1082,9 @@ Begin
     Exit;
 
   Try
-    Context.HandleLibGit2Output('git_repository_index', git_repository_index(@index, Context.Repository));
+    Context.HandleLibGit2Output('git_repository_index', git_repository_index(@idx, Context.Repository));
     Try
-      Context.HandleLibGit2Output('git_index_write_tree', git_index_write_tree(@treeoid, Index));
+      Context.HandleLibGit2Output('git_index_write_tree', git_index_write_tree(@treeoid, idx));
 
       Context.HandleLibGit2Output('git_tree_lookup', git_tree_lookup(@tree, Context.Repository, @treeoid));
       Try
@@ -934,7 +1157,7 @@ Begin
         Context.DoLibGit2Call('git_tree_free');
       End;
     Finally
-      git_index_free(index);
+      git_index_free(idx);
 
       Context.DoLibGit2Call('git_index_free');
     End;
@@ -949,7 +1172,7 @@ Var
   rebase: Pgit_rebase;
   signature: Pgit_signature;
   rebaseop: Pgit_rebase_operation;
-  index: Pgit_index;
+  idx: Pgit_index;
   headobject: Pgit_object;
   treeoid: git_oid;
   headtreeoid: Pgit_oid;
@@ -969,9 +1192,9 @@ Begin
         // A failed Rebase call leaves the current operation applied but not
         // committed. Commit it (after resolving conflicts) before asking
         // libgit2 for the next operation.
-        Context.HandleLibGit2Output('git_repository_index', git_repository_index(@index, Context.Repository));
+        Context.HandleLibGit2Output('git_repository_index', git_repository_index(@idx, Context.Repository));
         Try
-          hasconflicts := git_index_has_conflicts(index) <> 0;
+          hasconflicts := git_index_has_conflicts(idx) <> 0;
 
           If hasconflicts Then
             Context.DoLibGit2Call('git_index_has_conflicts', geTrue)
@@ -994,7 +1217,7 @@ Begin
 
               Context.DoLibGit2Call('git_object_id');
 
-              Context.HandleLibGit2Output('git_index_write_tree', git_index_write_tree(@treeoid, index));
+              Context.HandleLibGit2Output('git_index_write_tree', git_index_write_tree(@treeoid, idx));
 
               If git_oid_cmp(@treeoid, headtreeoid) <> 0 Then
               Begin
@@ -1011,7 +1234,7 @@ Begin
             End;
           End;
         Finally
-          git_index_free(index);
+          git_index_free(idx);
 
           Context.DoLibGit2Call('git_index_free');
         End;
